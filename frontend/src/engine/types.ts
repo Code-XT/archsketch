@@ -1,0 +1,222 @@
+/**
+ * Core graph model shared by the simulator, auditor, patcher and share codec.
+ * The engine is pure TypeScript with no React / DOM dependencies.
+ */
+
+export type NodeKind =
+  | "client"
+  | "cdn"
+  | "gateway"
+  | "lb"
+  | "app"
+  | "queue"
+  | "worker"
+  | "cache"
+  | "db_primary"
+  | "db_replica"
+  | "object_storage";
+
+export type Tier = "small" | "medium" | "large" | "xlarge";
+export const TIERS: readonly Tier[] = ["small", "medium", "large", "xlarge"];
+
+export interface ClientConfig {
+  /** Peak offered load, requests per second. */
+  rps: number;
+  /** Fraction of requests that are reads (0..1). */
+  readRatio: number;
+  /** Average response payload in KB (drives bandwidth cost). */
+  payloadKb: number;
+}
+export interface CdnConfig {
+  /** Fraction of reads served from the edge (0..1). */
+  hitRate: number;
+}
+export interface GatewayConfig {
+  rateLimit: boolean;
+  limitRps: number;
+}
+export interface LbConfig {
+  algorithm: "round_robin" | "least_conn";
+}
+export interface AppConfig {
+  instances: number;
+  tier: Tier;
+}
+export interface QueueConfig {
+  brokers: number;
+  /** Marks this queue as a dead-letter queue (never used as a primary write path). */
+  deadLetter: boolean;
+  retentionHours: number;
+}
+export interface WorkerConfig {
+  instances: number;
+  tier: Tier;
+  /** Fraction of messages that fail permanently (poison / declined) and go to the DLQ. */
+  failureRate: number;
+}
+export interface CacheConfig {
+  /** Steady-state hit rate for warm keys (0..1). */
+  hitRate: number;
+  ttlSec: number;
+  tier: Tier;
+  /** Read replicas (0 = single node). */
+  replicas: number;
+}
+export interface DbPrimaryConfig {
+  tier: Tier;
+  /** Synchronous Multi-AZ standby (automatic failover). */
+  standby: boolean;
+  storageGb: number;
+}
+export interface DbReplicaConfig {
+  tier: Tier;
+}
+export interface ObjectStorageConfig {
+  /** Fraction of upstream requests that also touch a blob (GET for reads, PUT for writes). */
+  share: number;
+  storedGb: number;
+}
+
+export interface NodeConfigMap {
+  client: ClientConfig;
+  cdn: CdnConfig;
+  gateway: GatewayConfig;
+  lb: LbConfig;
+  app: AppConfig;
+  queue: QueueConfig;
+  worker: WorkerConfig;
+  cache: CacheConfig;
+  db_primary: DbPrimaryConfig;
+  db_replica: DbReplicaConfig;
+  object_storage: ObjectStorageConfig;
+}
+
+export interface XY {
+  x: number;
+  y: number;
+}
+
+export interface SimNodeOf<K extends NodeKind> {
+  id: string;
+  kind: K;
+  label: string;
+  config: NodeConfigMap[K];
+  /** Chaos: node killed. */
+  down?: boolean;
+  /** Chaos (clients only): 5x flash-sale spike. */
+  spike?: boolean;
+  /** Canvas position; ignored by the engine. */
+  position?: XY;
+}
+
+export type SimNode = { [K in NodeKind]: SimNodeOf<K> }[NodeKind];
+
+export interface SimEdge {
+  id: string;
+  source: string;
+  target: string;
+}
+
+export interface SimGraph {
+  nodes: SimNode[];
+  edges: SimEdge[];
+}
+
+/** Request classes flowing through the graph. */
+export type FlowClass = "read" | "write" | "async" | "repl";
+export const FLOW_CLASSES: readonly FlowClass[] = ["read", "write", "async", "repl"];
+export type ClassVec = Record<FlowClass, number>;
+
+export type NodeStatus = "idle" | "healthy" | "warm" | "hot" | "overloaded" | "down";
+export type LatencyBand = "idle" | "green" | "amber" | "red";
+
+export interface QueueMetrics {
+  backlog: number;
+  consumeRps: number;
+  consumerCapacityRps: number;
+  /** Net backlog change per second (positive = falling behind). */
+  growthRps: number;
+  lagSec: number;
+}
+
+export interface NodeMetrics {
+  id: string;
+  kind: NodeKind;
+  /** Arrivals per class (req/s). */
+  arrivals: ClassVec;
+  inRps: number;
+  servedRps: number;
+  droppedRps: number;
+  /** Requests rejected by a rate limiter (HTTP 429). */
+  throttledRps: number;
+  /** Max sustainable req/s at the current request mix (Infinity for managed edge services). */
+  capacityRps: number;
+  /** Offered load / capacity. >1 means the node is overloaded and dropping. */
+  demand: number;
+  /** Busy fraction of servers (0..1). */
+  utilization: number;
+  servers: number;
+  /** This node's own sojourn time (service + queueing wait). */
+  p50Ms: number;
+  p99Ms: number;
+  /** Latency including everything synchronously downstream of this node. */
+  e2eP50Ms: number;
+  e2eP99Ms: number;
+  /** Fraction of requests arriving here that ultimately fail (dropped here or downstream). */
+  failRate: number;
+  status: NodeStatus;
+  queue?: QueueMetrics;
+  effectiveHitRate?: number;
+  /** Messages lost because a worker has no dead-letter queue (msg/s). */
+  lostRps?: number;
+}
+
+export interface EdgeMetrics {
+  id: string;
+  rps: number;
+  latencyMs: number;
+  band: LatencyBand;
+  /** Edge crosses an async boundary (queue consumption / replication). */
+  async: boolean;
+}
+
+export interface CostLine {
+  nodeId: string | null;
+  label: string;
+  category: CostCategory;
+  monthly: number;
+}
+export type CostCategory = "compute" | "database" | "cache" | "messaging" | "network" | "storage";
+
+export interface CostBreakdown {
+  total: number;
+  byCategory: Record<CostCategory, number>;
+  lines: CostLine[];
+}
+
+export interface SimSummary {
+  offeredRps: number;
+  successRps: number;
+  failedRps: number;
+  throttledRps: number;
+  successRate: number;
+  p50Ms: number;
+  p99Ms: number;
+  /** Most saturated node (highest demand), if any is meaningfully loaded. */
+  bottleneckId: string | null;
+  asyncLostRps: number;
+}
+
+export interface SimResult {
+  nodes: Record<string, NodeMetrics>;
+  edges: Record<string, EdgeMetrics>;
+  summary: SimSummary;
+  cost: CostBreakdown;
+  /** Edges ignored because they close a cycle. */
+  cycleEdges: string[];
+}
+
+export interface SimState {
+  /** Queue backlog (messages) by queue node id. */
+  backlog: Record<string, number>;
+}

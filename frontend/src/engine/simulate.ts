@@ -1,0 +1,610 @@
+/**
+ * Deterministic steady-state traffic simulator.
+ *
+ * 1. Flows (req/s per class) are pushed from client nodes through the graph in
+ *    topological order. Each node is an M/M/c station: it serves up to its
+ *    capacity and drops the excess, then routes what it served to its children
+ *    according to its kind (CDN offload, cache-aside, read/write splitting...).
+ * 2. A backward pass composes end-to-end latency and failure probability:
+ *    E2E(n) = own(n) + Σ fraction · E2E(child) over synchronous routes.
+ * 3. Queues are async boundaries: producers only see the enqueue latency, and
+ *    consumers pull at their own capacity while backlog is integrated over
+ *    simulated time by `stepState`.
+ *
+ * Same graph + same state → same result. No randomness, no clocks.
+ */
+import { SPECS, serversFor, serviceMsFor } from "./catalog";
+import { estimateCost } from "./cost";
+import { expQuantile, mmcWait } from "./queueing";
+import {
+  FLOW_CLASSES,
+  type ClassVec,
+  type EdgeMetrics,
+  type FlowClass,
+  type LatencyBand,
+  type NodeMetrics,
+  type NodeStatus,
+  type SimGraph,
+  type SimNode,
+  type SimResult,
+  type SimState,
+} from "./types";
+
+export const SPIKE_MULTIPLIER = 5;
+/** Utilisation ceiling used for latency maths so waits stay finite at saturation. */
+const RHO_MAX = 0.995;
+/** Pull consumers never queue internally; waiting happens in the broker. */
+const PULL_RHO_MAX = 0.85;
+export const LATENCY_GREEN_MS = 50;
+export const LATENCY_AMBER_MS = 250;
+
+interface Route {
+  target: string;
+  edgeId: string;
+  /** Fraction of this node's served class-`from` traffic sent along the edge. */
+  fraction: number;
+  from: FlowClass;
+  /** Class of the traffic as seen by the target. */
+  to: FlowClass;
+  /** Async boundary: contributes load downstream but not upstream latency/failure. */
+  detached: boolean;
+}
+
+interface Child {
+  node: SimNode;
+  edgeId: string;
+}
+
+const zero = (): ClassVec => ({ read: 0, write: 0, async: 0, repl: 0 });
+const sum = (v: ClassVec) => v.read + v.write + v.async + v.repl;
+
+export function emptyState(): SimState {
+  return { backlog: {} };
+}
+
+/** Effective cache hit rate: short TTLs expire hot keys before they are reused. */
+export function effectiveHitRate(hitRate: number, ttlSec: number): number {
+  return Math.max(0, Math.min(1, hitRate * (ttlSec / (ttlSec + 5))));
+}
+
+/** Offered load (req/s) of a client node, including the flash-sale spike. */
+export function clientRps(node: SimNode): number {
+  if (node.kind !== "client" || node.down) return 0;
+  return node.config.rps * (node.spike ? SPIKE_MULTIPLIER : 1);
+}
+
+/** Max requests/s a node can serve for a given class (Infinity for managed services). */
+export function capacityRps(node: SimNode, cls: FlowClass = "read"): number {
+  const c = serversFor(node);
+  if (!Number.isFinite(c)) return Infinity;
+  const s = serviceMsFor(node, cls);
+  return s > 0 ? c / (s / 1000) : Infinity;
+}
+
+/** Removes self-loops, duplicates and dangling edges; returns cycle-closing edges separately. */
+export function normalizeGraph(graph: SimGraph) {
+  const byId = new Map<string, SimNode>();
+  for (const n of graph.nodes) if (!byId.has(n.id)) byId.set(n.id, n);
+  const seen = new Set<string>();
+  const edges = graph.edges.filter((e) => {
+    const key = `${e.source}->${e.target}`;
+    if (e.source === e.target || !byId.has(e.source) || !byId.has(e.target) || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  // Iterative DFS to find back edges (cycle closers). Visit order follows node order: deterministic.
+  const out = new Map<string, typeof edges>();
+  for (const id of byId.keys()) out.set(id, []);
+  for (const e of edges) out.get(e.source)!.push(e);
+  const color = new Map<string, 0 | 1 | 2>();
+  const cycleEdges = new Set<string>();
+  for (const root of byId.keys()) {
+    if (color.get(root)) continue;
+    const stack: { id: string; i: number }[] = [{ id: root, i: 0 }];
+    color.set(root, 1);
+    while (stack.length) {
+      const top = stack[stack.length - 1];
+      const list = out.get(top.id)!;
+      if (top.i >= list.length) {
+        color.set(top.id, 2);
+        stack.pop();
+        continue;
+      }
+      const e = list[top.i++];
+      const c = color.get(e.target) ?? 0;
+      if (c === 1) cycleEdges.add(e.id);
+      else if (c === 0) {
+        color.set(e.target, 1);
+        stack.push({ id: e.target, i: 0 });
+      }
+    }
+  }
+  const dag = edges.filter((e) => !cycleEdges.has(e.id));
+
+  // Kahn's algorithm, stable on original node order.
+  const indeg = new Map<string, number>();
+  for (const id of byId.keys()) indeg.set(id, 0);
+  for (const e of dag) indeg.set(e.target, indeg.get(e.target)! + 1);
+  const order: string[] = [];
+  const ready = [...byId.keys()].filter((id) => indeg.get(id) === 0);
+  while (ready.length) {
+    const id = ready.shift()!;
+    order.push(id);
+    for (const e of dag) {
+      if (e.source !== id) continue;
+      const d = indeg.get(e.target)! - 1;
+      indeg.set(e.target, d);
+      if (d === 0) ready.push(e.target);
+    }
+  }
+
+  const children = new Map<string, Child[]>();
+  for (const id of byId.keys()) children.set(id, []);
+  for (const e of dag) children.get(e.source)!.push({ node: byId.get(e.target)!, edgeId: e.id });
+
+  return { byId, edges: dag, order, children, cycleEdges: [...cycleEdges] };
+}
+
+/** Prefer healthy targets; if every target is down, traffic still goes there (and fails). */
+function live(list: Child[]): Child[] {
+  const up = list.filter((c) => !c.node.down);
+  return up.length ? up : list;
+}
+
+function splitEqual(list: Child[]): { child: Child; w: number }[] {
+  return list.map((child) => ({ child, w: 1 / list.length }));
+}
+
+function splitByCapacity(list: Child[], cls: FlowClass): { child: Child; w: number }[] {
+  const caps = list.map((c) => capacityRps(c.node, cls));
+  if (caps.some((c) => !Number.isFinite(c)) || caps.every((c) => c <= 0)) return splitEqual(list);
+  const total = caps.reduce((a, b) => a + b, 0);
+  return list.map((child, i) => ({ child, w: caps[i] / total }));
+}
+
+function classify(children: Child[]) {
+  const of = (pred: (n: SimNode) => boolean) => children.filter((c) => pred(c.node));
+  return {
+    caches: of((n) => n.kind === "cache"),
+    primaries: of((n) => n.kind === "db_primary"),
+    replicas: of((n) => n.kind === "db_replica"),
+    queues: of((n) => n.kind === "queue" && !n.config.deadLetter),
+    dlqs: of((n) => n.kind === "queue" && n.config.deadLetter),
+    blobs: of((n) => n.kind === "object_storage"),
+    others: of(
+      (n) => !["cache", "db_primary", "db_replica", "queue", "object_storage", "client"].includes(n.kind),
+    ),
+  };
+}
+
+/** Read path to the database tier: live replicas (by capacity) → primary → dead replicas. */
+function dbReadTargets(primaries: Child[], replicas: Child[]) {
+  const upReplicas = replicas.filter((r) => !r.node.down);
+  if (upReplicas.length) return splitByCapacity(upReplicas, "read");
+  if (primaries.length) return splitEqual(live(primaries));
+  if (replicas.length) return splitEqual(replicas);
+  return [];
+}
+
+function cacheHit(node: SimNode): number {
+  return node.kind === "cache" ? effectiveHitRate(node.config.hitRate, node.config.ttlSec) : 0;
+}
+
+/** Builds the routing table of a node. `lost` accumulates messages dropped for lack of a DLQ. */
+function routeNode(
+  node: SimNode,
+  children: Child[],
+  lost: { rps: number },
+  served: ClassVec,
+  childrenOf: (id: string) => Child[],
+): Route[] {
+  const routes: Route[] = [];
+  const add = (
+    targets: { child: Child; w: number }[],
+    from: FlowClass,
+    fraction: number,
+    to: FlowClass = from,
+    detached = false,
+  ) => {
+    if (fraction <= 0) return;
+    for (const { child, w } of targets)
+      routes.push({ target: child.node.id, edgeId: child.edgeId, fraction: fraction * w, from, to, detached });
+  };
+  if (!children.length) {
+    if (node.kind === "worker") lost.rps += sum(served) * node.config.failureRate;
+    return routes;
+  }
+
+  switch (node.kind) {
+    case "client":
+    case "gateway":
+      for (const cls of FLOW_CLASSES) add(splitEqual(live(children)), cls, 1);
+      break;
+    case "lb": {
+      const targets = live(children);
+      for (const cls of FLOW_CLASSES)
+        add(node.config.algorithm === "least_conn" ? splitByCapacity(targets, cls) : splitEqual(targets), cls, 1);
+      break;
+    }
+    case "cdn": {
+      const t = splitEqual(live(children));
+      add(t, "read", 1 - node.config.hitRate);
+      add(t, "write", 1);
+      add(t, "async", 1);
+      break;
+    }
+    case "app": {
+      const g = classify(children);
+      const upCaches = g.caches.filter((c) => !c.node.down);
+      const others = g.others.length ? splitEqual(live(g.others)) : [];
+      // Reads: cache-aside lookup, then misses to the DB tier.
+      let missFraction = 1;
+      if (upCaches.length) {
+        add(splitEqual(upCaches), "read", 1);
+        const hit = upCaches.reduce((a, c) => a + cacheHit(c.node), 0) / upCaches.length;
+        // A cache wired to a database fetches its own misses (read-through).
+        const readThrough = upCaches.every((c) =>
+          childrenOf(c.node.id).some((k) => k.node.kind === "db_primary" || k.node.kind === "db_replica"),
+        );
+        missFraction = readThrough ? 0 : 1 - hit;
+      }
+      add(dbReadTargets(g.primaries, g.replicas), "read", missFraction);
+      // Writes (and anything async arriving at an app): queue if present, else the primary.
+      for (const cls of ["write", "async"] as const) {
+        if (g.queues.length) add(splitEqual(live(g.queues)), cls, 1, "write");
+        else if (g.primaries.length) add(splitEqual(live(g.primaries)), cls, 1, cls);
+        if (upCaches.length) add(splitEqual(upCaches), cls, 1, "write"); // invalidation
+      }
+      for (const b of g.blobs) {
+        if (b.node.kind !== "object_storage") continue;
+        const share = b.node.config.share / g.blobs.length;
+        add([{ child: b, w: 1 }], "read", share, "read");
+        add([{ child: b, w: 1 }], "write", share, "write");
+      }
+      for (const cls of ["read", "write", "async"] as const) add(others, cls, 1);
+      break;
+    }
+    case "worker": {
+      const g = classify(children);
+      const f = node.config.failureRate;
+      const upCaches = g.caches.filter((c) => !c.node.down);
+      for (const cls of ["async", "write", "read"] as const) {
+        if (g.primaries.length) add(splitEqual(live(g.primaries)), cls, 1 - f, "async");
+        if (g.queues.length) add(splitEqual(live(g.queues)), cls, 1 - f, "write");
+        if (g.dlqs.length) add(splitEqual(live(g.dlqs)), cls, f, "write");
+        if (upCaches.length) add(splitEqual(upCaches), cls, 1 - f, "write");
+        for (const b of g.blobs)
+          if (b.node.kind === "object_storage")
+            add([{ child: b, w: 1 }], cls, b.node.config.share / g.blobs.length, "write");
+        if (g.others.length) add(splitEqual(live(g.others)), cls, 1 - f, "write");
+      }
+      if (!g.dlqs.length) lost.rps += sum(served) * f;
+      break;
+    }
+    case "cache": {
+      // Read-through: a cache wired to a database fetches its own misses.
+      const g = classify(children);
+      add(dbReadTargets(g.primaries, g.replicas), "read", 1 - cacheHit(node));
+      break;
+    }
+    case "db_primary": {
+      // Physical replication: every live replica replays every write.
+      const g = classify(children);
+      const up = g.replicas.filter((r) => !r.node.down);
+      for (const r of up) {
+        add([{ child: r, w: 1 }], "write", 1, "repl", true);
+        add([{ child: r, w: 1 }], "async", 1, "repl", true);
+      }
+      break;
+    }
+    case "queue":
+      // Consumption is pull-based and handled by the caller (absolute rates, detached).
+      break;
+    default:
+      break;
+  }
+  return routes;
+}
+
+interface OwnLatency {
+  p50: ClassVec;
+  /** (p99 − p50)² per class; variances add along a path. */
+  var: ClassVec;
+}
+
+export function simulate(graph: SimGraph, state: SimState = emptyState()): SimResult {
+  const { byId, order, children, cycleEdges, edges } = normalizeGraph(graph);
+
+  const arrivals = new Map<string, ClassVec>();
+  for (const id of byId.keys()) arrivals.set(id, zero());
+  const edgeFlow = new Map<string, ClassVec>();
+  for (const e of edges) edgeFlow.set(e.id, zero());
+
+  const routesOf = new Map<string, Route[]>();
+  const ownOf = new Map<string, OwnLatency>();
+  const dropFrac = new Map<string, number>();
+  const metrics: Record<string, NodeMetrics> = {};
+  let asyncLostRps = 0;
+
+  for (const id of byId.keys()) {
+    const n = byId.get(id)!;
+    if (n.kind === "client") {
+      const rps = clientRps(n);
+      const a = arrivals.get(id)!;
+      a.read += rps * n.config.readRatio;
+      a.write += rps * (1 - n.config.readRatio);
+    }
+  }
+
+  for (const id of order) {
+    const node = byId.get(id)!;
+    const spec = SPECS[node.kind];
+    const arr = arrivals.get(id)!;
+    const lambda = sum(arr);
+    const kids = children.get(id)!;
+
+    // ---- Admission: rate limiting -------------------------------------------------
+    let throttled = 0;
+    let admitted: ClassVec = { ...arr };
+    if (!node.down && node.kind === "gateway" && node.config.rateLimit && lambda > node.config.limitRps) {
+      const keep = node.config.limitRps / lambda;
+      throttled = lambda * (1 - keep);
+      admitted = { read: arr.read * keep, write: arr.write * keep, async: arr.async * keep, repl: arr.repl * keep };
+    }
+    const admittedTotal = sum(admitted);
+
+    // ---- Capacity & M/M/c ----------------------------------------------------------
+    const servers = serversFor(node);
+    const managed = !Number.isFinite(servers);
+    const svc = {} as ClassVec;
+    for (const cls of FLOW_CLASSES) svc[cls] = serviceMsFor(node, cls);
+    const workMs = FLOW_CLASSES.reduce((acc, cls) => acc + admitted[cls] * svc[cls], 0); // ms of work per s
+    const erlangs = workMs / 1000;
+    const meanSvc = admittedTotal > 0 ? workMs / admittedTotal : svc.read || svc.write || svc.async || 1;
+    const demand = managed || servers <= 0 ? (servers <= 0 && admittedTotal > 0 ? Infinity : 0) : erlangs / servers;
+
+    let keep = 1;
+    if (node.down) keep = 0;
+    else if (!managed && demand > 1) keep = 1 / demand;
+    const served: ClassVec = {
+      read: admitted.read * keep,
+      write: admitted.write * keep,
+      async: admitted.async * keep,
+      repl: admitted.repl * keep,
+    };
+    const servedTotal = sum(served);
+    const dropped = admittedTotal - servedTotal;
+    asyncLostRps += admitted.async * (1 - keep);
+    dropFrac.set(id, lambda > 0 ? (dropped + throttled) / lambda : node.down ? 1 : 0);
+
+    // Own latency per class.
+    const own: OwnLatency = { p50: zero(), var: zero() };
+    let wait = { waitP50Ms: 0, waitP99Ms: 0 };
+    let pen50 = 0;
+    let pen99 = 0;
+    if (!managed && servers > 0 && admittedTotal > 0) {
+      const rhoCap = node.kind === "worker" ? PULL_RHO_MAX : RHO_MAX;
+      const rho = Math.min(demand, rhoCap);
+      wait = mmcWait(servers, rho * servers, meanSvc);
+      if (demand > 1) {
+        // Overload: bounded queues are full and requests sit until timeouts.
+        const o = Math.min(1, demand - 1);
+        pen50 = 150 + 850 * o;
+        pen99 = 1500 + 1500 * o;
+      }
+    }
+    for (const cls of FLOW_CLASSES) {
+      const s = svc[cls];
+      const p50 = spec.baseMs + expQuantile(s, 0.5) + wait.waitP50Ms + pen50;
+      const p99 = spec.baseMs + expQuantile(s, 0.99) + wait.waitP99Ms + pen99;
+      own.p50[cls] = p50;
+      own.var[cls] = (p99 - p50) ** 2;
+    }
+    ownOf.set(id, own);
+
+    // ---- Routing -------------------------------------------------------------------
+    const lost = { rps: 0 };
+    let routes: Route[] = [];
+    let queueInfo: NodeMetrics["queue"];
+    if (!node.down) {
+      if (node.kind === "queue") {
+        const consumers = kids.filter((c) => !c.node.down);
+        const capacities = consumers.map((c) => capacityRps(c.node, "async"));
+        const consumerCap = capacities.reduce((a, b) => a + b, 0);
+        const backlog = Math.max(0, state.backlog[id] ?? 0);
+        const consume = consumers.length ? (backlog > 0 ? consumerCap : Math.min(servedTotal, consumerCap)) : 0;
+        consumers.forEach((c, i) => {
+          const w = Number.isFinite(consumerCap) ? capacities[i] / consumerCap : 1 / consumers.length;
+          const rate = Number.isFinite(consume) ? consume * w : servedTotal * w;
+          arrivals.get(c.node.id)!.async += rate;
+          edgeFlow.get(c.edgeId)!.async += rate;
+          routes.push({ target: c.node.id, edgeId: c.edgeId, fraction: 0, from: "write", to: "async", detached: true });
+        });
+        const consumed = Number.isFinite(consume) ? consume : servedTotal;
+        queueInfo = {
+          backlog,
+          consumeRps: consumed,
+          consumerCapacityRps: consumerCap,
+          growthRps: servedTotal - consumed,
+          lagSec: consumed > 0 ? backlog / consumed : backlog > 0 ? Infinity : 0,
+        };
+      } else {
+        routes = routeNode(node, kids, lost, served, (cid) => children.get(cid) ?? []);
+        for (const r of routes) {
+          const rate = served[r.from] * r.fraction;
+          if (rate <= 0) continue;
+          arrivals.get(r.target)![r.to] += rate;
+          edgeFlow.get(r.edgeId)![r.to] += rate;
+        }
+      }
+    }
+    routesOf.set(id, routes);
+    asyncLostRps += lost.rps;
+
+    const capacity = managed ? Infinity : servers > 0 ? servers / (meanSvc / 1000) : 0;
+    let status: NodeStatus;
+    if (node.down) status = "down";
+    else if (lambda <= 0 && !(queueInfo && queueInfo.backlog > 0)) status = "idle";
+    else if (demand > 1) status = "overloaded";
+    else if (demand > 0.85) status = "hot";
+    else if (demand > 0.6) status = "warm";
+    else status = "healthy";
+    // A dead-letter queue is supposed to accumulate (messages are parked for humans).
+    const parking = node.kind === "queue" && node.config.deadLetter;
+    if (queueInfo && !parking && status !== "down" && queueInfo.growthRps > 0.5)
+      status = queueInfo.lagSec > 60 ? "overloaded" : "hot";
+
+    metrics[id] = {
+      id,
+      kind: node.kind,
+      arrivals: arr,
+      inRps: lambda,
+      servedRps: servedTotal,
+      droppedRps: dropped,
+      throttledRps: throttled,
+      capacityRps: capacity,
+      demand: Number.isFinite(demand) ? demand : 1e9,
+      utilization: managed ? 0 : Math.min(1, Number.isFinite(demand) ? demand : 1),
+      servers: managed ? Infinity : servers,
+      p50Ms: 0,
+      p99Ms: 0,
+      e2eP50Ms: 0,
+      e2eP99Ms: 0,
+      failRate: 0,
+      status,
+      queue: queueInfo,
+      effectiveHitRate: node.kind === "cache" ? cacheHit(node) : undefined,
+      lostRps: node.kind === "worker" ? lost.rps : undefined,
+    };
+  }
+
+  // ---- Backward pass: end-to-end latency & failure -------------------------------
+  const e50 = new Map<string, ClassVec>();
+  const eVar = new Map<string, ClassVec>();
+  const fail = new Map<string, ClassVec>();
+  for (let i = order.length - 1; i >= 0; i--) {
+    const id = order[i];
+    const own = ownOf.get(id)!;
+    const d = dropFrac.get(id)!;
+    const routes = routesOf.get(id)!.filter((r) => !r.detached);
+    const L = { ...own.p50 };
+    const V = { ...own.var };
+    const F = zero();
+    for (const cls of FLOW_CLASSES) {
+      let downstreamFail = 0;
+      for (const r of routes) {
+        if (r.from !== cls) continue;
+        L[cls] += r.fraction * e50.get(r.target)![r.to];
+        V[cls] += r.fraction * eVar.get(r.target)![r.to];
+        downstreamFail += r.fraction * fail.get(r.target)![r.to];
+      }
+      F[cls] = d + (1 - d) * Math.min(1, downstreamFail);
+    }
+    e50.set(id, L);
+    eVar.set(id, V);
+    fail.set(id, F);
+
+    const m = metrics[id];
+    const w = m.inRps > 0 ? m.arrivals : ({ read: 1, write: 0, async: 0, repl: 0 } as ClassVec);
+    const wt = sum(w);
+    const avg = (v: ClassVec) => FLOW_CLASSES.reduce((a, c) => a + v[c] * w[c], 0) / wt;
+    m.p50Ms = avg(own.p50);
+    m.p99Ms = avg(own.p50) + Math.sqrt(avg(own.var));
+    m.e2eP50Ms = avg(L);
+    m.e2eP99Ms = avg(L) + Math.sqrt(avg(V));
+    m.failRate = byId.get(id)!.down ? 1 : avg(F);
+  }
+
+  // ---- Edges ---------------------------------------------------------------------
+  const edgeMetrics: Record<string, EdgeMetrics> = {};
+  const detachedEdges = new Set<string>();
+  for (const routes of routesOf.values()) for (const r of routes) if (r.detached) detachedEdges.add(r.edgeId);
+  for (const e of edges) {
+    const flow = edgeFlow.get(e.id)!;
+    const rps = sum(flow);
+    const target = byId.get(e.target)!;
+    const tm = metrics[e.target];
+    const L = e50.get(e.target)!;
+    const F = fail.get(e.target)!;
+    const latency = rps > 0 ? FLOW_CLASSES.reduce((a, c) => a + flow[c] * L[c], 0) / rps : tm.e2eP50Ms;
+    const failRate = rps > 0 ? FLOW_CLASSES.reduce((a, c) => a + flow[c] * F[c], 0) / rps : tm.failRate;
+    const source = metrics[e.source];
+    let band: LatencyBand;
+    if (target.down && (rps > 0 || source.inRps > 0)) band = "red";
+    else if (rps < 0.01) band = "idle";
+    else if (failRate > 0.01 || latency > LATENCY_AMBER_MS) band = "red";
+    else if (latency > LATENCY_GREEN_MS || tm.status === "hot" || tm.status === "overloaded") band = "amber";
+    else band = "green";
+    const srcNode = byId.get(e.source)!;
+    const parking = srcNode.kind === "queue" && srcNode.config.deadLetter;
+    if (!parking && source.queue && source.queue.growthRps > 0.5) band = source.queue.lagSec > 60 ? "red" : "amber";
+    edgeMetrics[e.id] = { id: e.id, rps, latencyMs: latency, band, async: detachedEdges.has(e.id) };
+  }
+
+  // ---- Summary -------------------------------------------------------------------
+  let offered = 0;
+  let success = 0;
+  let lat50 = 0;
+  let lat99 = 0;
+  for (const n of byId.values()) {
+    if (n.kind !== "client") continue;
+    const m = metrics[n.id];
+    if (m.inRps <= 0) continue;
+    offered += m.inRps;
+    success += m.inRps * (1 - m.failRate);
+    lat50 += m.inRps * m.e2eP50Ms;
+    lat99 += m.inRps * m.e2eP99Ms;
+  }
+  const throttledRps = Object.values(metrics).reduce((a, m) => a + m.throttledRps, 0);
+  const failedRps = Math.max(0, offered - success - throttledRps);
+  let bottleneckId: string | null = null;
+  let worst = 0.5;
+  for (const m of Object.values(metrics)) {
+    if (m.status === "down") continue;
+    const bn = byId.get(m.id)!;
+    if (bn.kind === "queue" && bn.config.deadLetter) continue;
+    const score = m.queue && m.queue.growthRps > 0.5 ? 1 + m.queue.growthRps / Math.max(1, m.inRps) : m.demand;
+    if (score > worst) {
+      worst = score;
+      bottleneckId = m.id;
+    }
+  }
+
+  const result: SimResult = {
+    nodes: metrics,
+    edges: edgeMetrics,
+    summary: {
+      offeredRps: offered,
+      successRps: success,
+      failedRps,
+      throttledRps,
+      successRate: offered > 0 ? success / offered : 1,
+      p50Ms: offered > 0 ? lat50 / offered : 0,
+      p99Ms: offered > 0 ? lat99 / offered : 0,
+      bottleneckId,
+      asyncLostRps,
+    },
+    cost: { total: 0, byCategory: { compute: 0, database: 0, cache: 0, messaging: 0, network: 0, storage: 0 }, lines: [] },
+    cycleEdges,
+  };
+  result.cost = estimateCost(graph, result);
+  return result;
+}
+
+/**
+ * Advances queue backlogs by `dtSec` of simulated time using the rates in `result`.
+ * Backlog beyond the retention window is discarded (Kafka deletes old segments).
+ */
+export function stepState(graph: SimGraph, state: SimState, result: SimResult, dtSec: number): SimState {
+  const backlog: Record<string, number> = {};
+  for (const n of graph.nodes) {
+    if (n.kind !== "queue") continue;
+    const m = result.nodes[n.id];
+    if (!m?.queue) continue;
+    const next = Math.max(0, m.queue.backlog + m.queue.growthRps * dtSec);
+    const retentionCap = Math.max(m.servedRps, 1) * n.config.retentionHours * 3600;
+    if (next > 0.5) backlog[n.id] = Math.min(next, retentionCap);
+  }
+  return { backlog };
+}
