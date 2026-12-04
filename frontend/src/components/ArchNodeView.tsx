@@ -1,0 +1,114 @@
+"use client";
+import { memo } from "react";
+import { Handle, Position, type NodeProps } from "@xyflow/react";
+import { SPECS } from "@/engine/catalog";
+import type { NodeStatus, SimNode } from "@/engine/types";
+import { fmtDuration, fmtMs, fmtPct, fmtRps } from "@/lib/format";
+import type { ArchNode } from "@/lib/graph";
+import { KindIcon } from "./KindIcon";
+import { useSim } from "./SimContext";
+
+export const STATUS_COLOR: Record<NodeStatus, string> = {
+  idle: "var(--color-dim)",
+  healthy: "var(--color-ok)",
+  warm: "var(--color-ok)",
+  hot: "var(--color-warn)",
+  overloaded: "var(--color-bad)",
+  down: "var(--color-bad)",
+};
+
+export const STATUS_TEXT: Record<NodeStatus, string> = {
+  idle: "No traffic",
+  healthy: "Healthy",
+  warm: "Busy",
+  hot: "Near capacity",
+  overloaded: "Overloaded",
+  down: "Offline",
+};
+
+export function configSummary(n: Pick<SimNode, "kind" | "config">): string {
+  const c = n.config as never as Record<string, never>;
+  switch (n.kind) {
+    case "client":
+      return `${fmtRps(c.rps)} rps, ${Math.round(c.readRatio * 100)}% reads`;
+    case "cdn":
+      return `${Math.round(c.hitRate * 100)}% served at edge`;
+    case "gateway":
+      return c.rateLimit ? `Limit ${fmtRps(c.limitRps)} rps` : "No rate limit";
+    case "lb":
+      return c.algorithm === "least_conn" ? "Least connections" : "Round-robin";
+    case "app":
+    case "worker":
+      return `${c.instances} × ${c.tier}`;
+    case "queue":
+      return c.deadLetter ? `Dead-letter, ${c.brokers} brokers` : `${c.brokers} brokers`;
+    case "cache":
+      return `${Math.round(c.hitRate * 100)}% hits, TTL ${fmtDuration(c.ttlSec)}`;
+    case "db_primary":
+      return `${c.tier}${c.standby ? " with standby" : ", no standby"}`;
+    case "db_replica":
+      return `${c.tier} read replica`;
+    case "object_storage":
+      return `${fmtRps(c.storedGb)} GB stored`;
+  }
+}
+
+function ArchNodeViewImpl({ id, data, selected }: NodeProps<ArchNode>) {
+  const { result } = useSim();
+  const m = result.nodes[id];
+  const spec = SPECS[data.kind];
+  const status: NodeStatus = m?.status ?? "idle";
+  const color = STATUS_COLOR[status];
+  const isBottleneck = result.summary.bottleneckId === id && (status === "hot" || status === "overloaded");
+
+  return (
+    <div
+      className={`arch-node ${selected ? "is-selected" : ""} ${data.down ? "is-down" : ""}`}
+      style={{ ["--status" as string]: color }}
+      aria-label={`${data.label}: ${STATUS_TEXT[status]}`}
+    >
+      {data.kind !== "client" && <Handle type="target" position={Position.Left} />}
+      <div className="arch-node__head">
+        <span className="arch-node__icon">
+          <KindIcon kind={data.kind} />
+        </span>
+        <span className="arch-node__title">{data.label}</span>
+        {data.spike && <span className="arch-node__badge">5×</span>}
+      </div>
+      <div className="arch-node__sub">{configSummary(data)}</div>
+      {m && (
+        <div className="arch-node__stats">
+          {data.down ? (
+            <span className="arch-node__offline">Offline</span>
+          ) : (
+            <>
+              <span title="Arrivals">{fmtRps(m.inRps)} rps</span>
+              {m.queue ? (
+                <span title="Consumer lag">lag {fmtDuration(m.queue.lagSec)}</span>
+              ) : data.kind === "client" ? (
+                <span title="End-to-end p99">p99 {fmtMs(m.e2eP99Ms)}</span>
+              ) : (
+                <span title="Time spent in this component, p99">p99 {fmtMs(m.p99Ms)}</span>
+              )}
+            </>
+          )}
+        </div>
+      )}
+      {m && !spec.managed && !data.down && (
+        <div className="arch-node__meter" title={`Utilisation ${fmtPct(m.demand, 0)}`}>
+          <span style={{ width: `${Math.min(100, m.demand * 100)}%` }} />
+        </div>
+      )}
+      {m && data.kind === "client" && !data.down && m.failRate > 0.0005 && (
+        <div className="arch-node__alert">{fmtPct(m.failRate)} failing</div>
+      )}
+      {m && m.droppedRps > 0.5 && <div className="arch-node__alert">Dropping {fmtRps(m.droppedRps)} rps</div>}
+      {isBottleneck && !m?.droppedRps && <div className="arch-node__tag">Bottleneck</div>}
+      {data.kind !== "object_storage" && data.kind !== "db_replica" && (
+        <Handle type="source" position={Position.Right} />
+      )}
+    </div>
+  );
+}
+
+export const ArchNodeView = memo(ArchNodeViewImpl);

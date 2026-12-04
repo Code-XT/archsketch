@@ -1,0 +1,199 @@
+"use client";
+import { useId } from "react";
+import { SPECS, sanitizeConfig } from "@/engine/catalog";
+import type { NodeKind, NodeMetrics } from "@/engine/types";
+import { FIELDS, type Field } from "@/lib/fields";
+import { fmtDuration, fmtMs, fmtPct, fmtRps } from "@/lib/format";
+import type { ArchData, ArchNode } from "@/lib/graph";
+import { KindIcon } from "./KindIcon";
+import { STATUS_COLOR, STATUS_TEXT } from "./ArchNodeView";
+
+const LOG_STEPS = 1000;
+const toLog = (v: number, min: number, max: number) =>
+  Math.round((Math.log(Math.max(min, v) / min) / Math.log(max / min)) * LOG_STEPS);
+const fromLog = (t: number, min: number, max: number) => {
+  const raw = min * Math.pow(max / min, t / LOG_STEPS);
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)) - 1);
+  return Math.round(raw / mag) * mag; // two significant figures
+};
+
+function formatValue(field: Extract<Field, { type: "slider" }>, v: number): string {
+  switch (field.unit) {
+    case "pct":
+      return fmtPct(v, field.step < 0.01 ? 1 : 0);
+    case "rps":
+      return `${fmtRps(v)} rps`;
+    case "s":
+      return fmtDuration(v);
+    case "kb":
+      return v >= 1024 ? `${(v / 1024).toFixed(1)} MB` : `${v} KB`;
+    case "gb":
+      return v >= 1024 ? `${(v / 1024).toFixed(1)} TB` : `${v} GB`;
+    default:
+      return String(v);
+  }
+}
+
+function FieldControl({
+  field,
+  value,
+  onChange,
+}: {
+  field: Field;
+  value: unknown;
+  onChange: (v: unknown) => void;
+}) {
+  const id = useId();
+  if (field.type === "toggle") {
+    return (
+      <label className="field field--toggle" htmlFor={id}>
+        <span>
+          <span className="field__label">{field.label}</span>
+          {field.hint && <span className="field__hint">{field.hint}</span>}
+        </span>
+        <input id={id} type="checkbox" role="switch" checked={Boolean(value)} onChange={(e) => onChange(e.target.checked)} />
+      </label>
+    );
+  }
+  if (field.type === "select") {
+    return (
+      <label className="field" htmlFor={id}>
+        <span className="field__label">{field.label}</span>
+        <select id={id} value={String(value)} onChange={(e) => onChange(e.target.value)}>
+          {field.options.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+      </label>
+    );
+  }
+  const v = Number(value);
+  const log = field.scale === "log";
+  return (
+    <label className="field" htmlFor={id}>
+      <span className="field__row">
+        <span className="field__label">{field.label}</span>
+        <output className="field__value">{formatValue(field, v)}</output>
+      </span>
+      <input
+        id={id}
+        type="range"
+        min={log ? 0 : field.min}
+        max={log ? LOG_STEPS : field.max}
+        step={log ? 1 : field.step}
+        value={log ? toLog(v, field.min, field.max) : v}
+        onChange={(e) => {
+          const t = Number(e.target.value);
+          onChange(log ? Math.min(field.max, Math.max(field.min, fromLog(t, field.min, field.max))) : t);
+        }}
+      />
+    </label>
+  );
+}
+
+function Stat({ label, value, tone }: { label: string; value: string; tone?: "bad" | "warn" }) {
+  return (
+    <div className={`stat ${tone ? `stat--${tone}` : ""}`}>
+      <dt>{label}</dt>
+      <dd>{value}</dd>
+    </div>
+  );
+}
+
+export function NodeStats({ m, kind }: { m: NodeMetrics; kind: NodeKind }) {
+  const managed = SPECS[kind].managed;
+  return (
+    <dl className="stats">
+      <Stat label="Arrivals" value={`${fmtRps(m.inRps)} rps`} />
+      {m.throttledRps > 0.5 && <Stat label="Rate-limited" value={`${fmtRps(m.throttledRps)} rps`} tone="warn" />}
+      {m.droppedRps > 0.5 && <Stat label="Dropped" value={`${fmtRps(m.droppedRps)} rps`} tone="bad" />}
+      {!managed && <Stat label="Capacity" value={`${fmtRps(m.capacityRps)} rps`} />}
+      {!managed && (
+        <Stat label="Utilisation" value={fmtPct(m.demand, 0)} tone={m.demand > 1 ? "bad" : m.demand > 0.85 ? "warn" : undefined} />
+      )}
+      {kind !== "client" && <Stat label="Own p50 / p99" value={`${fmtMs(m.p50Ms)} / ${fmtMs(m.p99Ms)}`} />}
+      <Stat label="Downstream p50 / p99" value={`${fmtMs(m.e2eP50Ms)} / ${fmtMs(m.e2eP99Ms)}`} />
+      <Stat label="Failing" value={fmtPct(m.failRate, 2)} tone={m.failRate > 0.01 ? "bad" : undefined} />
+      {m.effectiveHitRate !== undefined && <Stat label="Effective hit rate" value={fmtPct(m.effectiveHitRate)} />}
+      {m.queue && (
+        <>
+          <Stat label="Backlog" value={`${fmtRps(m.queue.backlog)} msgs`} tone={m.queue.growthRps > 0.5 ? "warn" : undefined} />
+          <Stat label="Consumers" value={`${fmtRps(m.queue.consumeRps)} of ${fmtRps(m.queue.consumerCapacityRps)} msg/s`} />
+          <Stat label="Consumer lag" value={fmtDuration(m.queue.lagSec)} />
+        </>
+      )}
+      {m.lostRps !== undefined && m.lostRps > 0.01 && (
+        <Stat label="Lost (no DLQ)" value={`${fmtRps(m.lostRps)} msg/s`} tone="bad" />
+      )}
+    </dl>
+  );
+}
+
+export interface InspectorProps {
+  node: ArchNode;
+  metrics: NodeMetrics | undefined;
+  onChange: (id: string, patch: Partial<ArchData>) => void;
+  onDelete: (id: string) => void;
+  children?: React.ReactNode;
+}
+
+export function Inspector({ node, metrics, onChange, onDelete, children }: InspectorProps) {
+  const { kind } = node.data;
+  const spec = SPECS[kind];
+  const status = metrics?.status ?? "idle";
+  const setField = (key: string, value: unknown) =>
+    onChange(node.id, { config: sanitizeConfig(kind, { [key]: value }, node.data.config as never) });
+
+  return (
+    <div className="inspector">
+      <header className="inspector__head">
+        <span className="inspector__icon">
+          <KindIcon kind={kind} size={20} />
+        </span>
+        <div>
+          <input
+            className="inspector__name"
+            value={node.data.label}
+            maxLength={40}
+            aria-label="Component name"
+            onChange={(e) => onChange(node.id, { label: e.target.value })}
+          />
+          <p className="inspector__kind">
+            {spec.title}
+            <span className="inspector__status" style={{ color: STATUS_COLOR[status] }}>
+              {STATUS_TEXT[status]}
+            </span>
+          </p>
+        </div>
+      </header>
+      <p className="inspector__desc">{spec.description}</p>
+
+      {children}
+
+      <section className="inspector__section" aria-label="Configuration">
+        <h3>Configuration</h3>
+        {FIELDS[kind].map((f) => (
+          <FieldControl
+            key={f.key}
+            field={f}
+            value={(node.data.config as unknown as Record<string, unknown>)[f.key]}
+            onChange={(v) => setField(f.key, v)}
+          />
+        ))}
+      </section>
+
+      {metrics && (
+        <section className="inspector__section" aria-label="Live metrics">
+          <h3>Live metrics</h3>
+          <NodeStats m={metrics} kind={kind} />
+        </section>
+      )}
+
+      <button type="button" className="btn btn--ghost btn--danger" onClick={() => onDelete(node.id)}>
+        Remove component
+      </button>
+    </div>
+  );
+}
