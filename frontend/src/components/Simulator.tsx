@@ -21,9 +21,12 @@ import type { NodeKind, SimGraph, SimState } from "@/engine/types";
 import { fromSimGraph, newId, structuralKey, toSimGraph, type ArchData, type ArchNode, type FlowEdge } from "@/lib/graph";
 import { ArchNodeView, STATUS_COLOR } from "./ArchNodeView";
 import { FlowEdgeView } from "./FlowEdgeView";
+import { ChaosControls } from "./ChaosControls";
+import { CostBreakdown } from "./CostBreakdown";
 import { Inspector } from "./Inspector";
 import { DRAG_MIME, Palette } from "./Palette";
 import { SimContext } from "./SimContext";
+import { SummaryBar } from "./SummaryBar";
 
 const nodeTypes = { arch: ArchNodeView };
 const edgeTypes = { flow: FlowEdgeView };
@@ -164,6 +167,21 @@ function Workbench() {
     [screenToFlowPosition, addNode],
   );
 
+  const selectNode = useCallback(
+    (id: string) => setNodes((ns) => ns.map((n) => ({ ...n, selected: n.id === id }))),
+    [setNodes],
+  );
+  const labelOf = useCallback((id: string) => nodes.find((n) => n.id === id)?.data.label ?? id, [nodes]);
+
+  // Global chaos: flash sale on every client / bring everything back.
+  const clients = nodes.filter((n) => n.data.kind === "client");
+  const flashSale = clients.length > 0 && clients.every((n) => n.data.spike);
+  const anyDown = nodes.some((n) => n.data.down);
+  const toggleFlashSale = () =>
+    setNodes((ns) => ns.map((n) => (n.data.kind === "client" ? { ...n, data: { ...n.data, spike: !flashSale } } : n)));
+  const restoreAll = () =>
+    setNodes((ns) => ns.map((n) => (n.data.down ? { ...n, data: { ...n.data, down: false } } : n)));
+
   const selected = nodes.find((n) => n.selected) ?? null;
   const preset = presetId ? presetById(presetId) : undefined;
   const ctx = useMemo(() => ({ result, reducedMotion }), [result, reducedMotion]);
@@ -193,6 +211,22 @@ function Workbench() {
             <button type="button" className="preset preset--blank" onClick={() => loadGraph({ nodes: [], edges: [] }, null)}>
               <span className="preset__name">Blank canvas</span>
               <span className="preset__tag">Start from scratch</span>
+            </button>
+          </div>
+          <div className="topbar__actions">
+            {anyDown && (
+              <button type="button" className="btn btn--ghost" onClick={restoreAll}>
+                Restore all components
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn--warn"
+              aria-pressed={flashSale}
+              disabled={clients.length === 0}
+              onClick={toggleFlashSale}
+            >
+              {flashSale ? "End flash sale" : "Flash sale: 5× traffic"}
             </button>
           </div>
         </header>
@@ -236,7 +270,9 @@ function Workbench() {
 
         <aside className="panel sidepanel" aria-label="Inspector">
           {selected ? (
-            <Inspector node={selected} metrics={result.nodes[selected.id]} onChange={updateNode} onDelete={deleteNode} />
+            <Inspector node={selected} metrics={result.nodes[selected.id]} onChange={updateNode} onDelete={deleteNode}>
+              <ChaosControls node={selected} onChange={updateNode} />
+            </Inspector>
           ) : (
             <div className="overview">
               <h2>{preset ? preset.name : "Your architecture"}</h2>
@@ -246,9 +282,12 @@ function Workbench() {
                 dropping requests.
               </p>
               {simSeconds > 0 && <p className="overview__clock">Simulated time: {Math.round(simSeconds)} s</p>}
+              <CostBreakdown cost={result.cost} />
             </div>
           )}
         </aside>
+
+        <SummaryBar result={result} labelOf={labelOf} onSelect={selectNode} />
       </div>
     </SimContext.Provider>
   );

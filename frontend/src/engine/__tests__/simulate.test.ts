@@ -192,6 +192,7 @@ describe("chaos: 5x flash-sale spike", () => {
     expect(r.summary.successRate).toBe(1);
     expect(r.summary.p99Ms).toBeLessThan(250);
     expect(r.nodes.kafka.queue!.growthRps).toBeGreaterThan(0);
+    expect(r.summary.bottleneckId).toBe("workers");
     for (let i = 0; i < 10; i++) {
       state = stepState(g, state, r, 1);
       r = simulate(g, state);

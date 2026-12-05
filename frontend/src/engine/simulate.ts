@@ -564,10 +564,18 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
     if (m.status === "down") continue;
     const bn = byId.get(m.id)!;
     if (bn.kind === "queue" && bn.config.deadLetter) continue;
-    const score = m.queue && m.queue.growthRps > 0.5 ? 1 + m.queue.growthRps / Math.max(1, m.inRps) : m.demand;
+    let id = m.id;
+    let score = m.demand;
+    if (m.queue && m.queue.growthRps > 0.5) {
+      // A growing backlog means the consumers are the constraint: blame the busiest one.
+      score = 1 + m.queue.growthRps / Math.max(1, m.inRps);
+      const consumers = (children.get(m.id) ?? []).filter((c) => !c.node.down);
+      const busiest = consumers.sort((a, b) => metrics[b.node.id].demand - metrics[a.node.id].demand)[0];
+      if (busiest) id = busiest.node.id;
+    }
     if (score > worst) {
       worst = score;
-      bottleneckId = m.id;
+      bottleneckId = id;
     }
   }
 

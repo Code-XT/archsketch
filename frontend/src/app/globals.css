@@ -584,3 +584,153 @@ body {
     animation: none !important;
   }
 }
+
+/* ---------- Chaos ---------- */
+.chaos {
+  border: 1px dashed color-mix(in srgb, var(--color-bad) 40%, var(--color-rule));
+  border-radius: 7px;
+  padding: 0.7rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+.chaos h3 {
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+.chaos__buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.chaos__hint {
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--color-dim);
+}
+
+/* ---------- Summary bar ---------- */
+.summary {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  background: var(--color-ink-deep);
+  border-top: 1px solid var(--color-rule);
+  overflow-x: auto;
+}
+.metric {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 0.1rem;
+  padding: 0.55rem 1.1rem;
+  border-right: 1px solid var(--color-rule);
+  min-width: max-content;
+}
+.metric__label {
+  font-size: 0.6875rem;
+  color: var(--color-dim);
+}
+.metric__value {
+  font-size: 1.0625rem;
+  font-weight: 650;
+  font-stretch: 105%;
+}
+.metric__value--quiet {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--color-dim);
+}
+.metric__sub {
+  font-size: 0.6875rem;
+  color: var(--color-bad);
+}
+.metric--ok .metric__value {
+  color: var(--color-ok);
+}
+.metric--warn .metric__value {
+  color: var(--color-warn);
+}
+.metric--bad .metric__value {
+  color: var(--color-bad);
+}
+.metric__link {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--color-warn);
+  text-align: left;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.metric--cost {
+  margin-left: auto;
+  min-width: 200px;
+  border-right: 0;
+  border-left: 1px solid var(--color-rule);
+}
+
+/* ---------- Cost ---------- */
+.costbar {
+  display: flex;
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--color-rule);
+  gap: 1px;
+}
+.cost {
+  border-top: 1px solid var(--color-rule);
+  padding-top: 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+.cost__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.cost__head h3 {
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+.cost__head strong {
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+.cost__cats li,
+.cost__lines li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.8125rem;
+  padding: 0.18rem 0;
+}
+.cost__swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  flex: none;
+}
+.cost__amt {
+  margin-left: auto;
+  font-weight: 600;
+}
+.cost__lines summary {
+  font-size: 0.8125rem;
+  color: var(--color-draft);
+  cursor: pointer;
+}
+.cost__lines li {
+  color: var(--color-dim);
+  font-size: 0.75rem;
+}
+.cost__lines li .cost__amt {
+  color: var(--color-chalk);
+}
+.cost__note,
+.overview__clock {
+  font-size: 0.75rem !important;
+  color: var(--color-dim);
+}
