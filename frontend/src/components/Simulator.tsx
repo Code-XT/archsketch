@@ -15,10 +15,12 @@ import {
   type IsValidConnection,
 } from "@xyflow/react";
 import { SPECS } from "@/engine/catalog";
+import { applyPatch, type PatchOp } from "@/engine/patch";
 import { PRESETS, presetById } from "@/engine/presets";
 import { emptyState, simulate, stepState } from "@/engine/simulate";
 import type { NodeKind, SimGraph, SimState } from "@/engine/types";
 import { fromSimGraph, newId, structuralKey, toSimGraph, type ArchData, type ArchNode, type FlowEdge } from "@/lib/graph";
+import { AnalyzeDrawer } from "./AnalyzeDrawer";
 import { ArchNodeView, STATUS_COLOR } from "./ArchNodeView";
 import { FlowEdgeView } from "./FlowEdgeView";
 import { ChaosControls } from "./ChaosControls";
@@ -62,6 +64,7 @@ function Workbench() {
   const [presetId, setPresetId] = useState<string | null>(DEFAULT_PRESET);
   const [simState, setSimState] = useState<SimState>(emptyState);
   const [simSeconds, setSimSeconds] = useState(0);
+  const [reviewOpen, setReviewOpen] = useState(false);
   const reducedMotion = usePrefersReducedMotion();
   const { screenToFlowPosition, fitView, getViewport } = useReactFlow();
   const wrapper = useRef<HTMLDivElement>(null);
@@ -91,6 +94,12 @@ function Workbench() {
     const t = window.setTimeout(() => fitView({ padding: 0.2 }), 50);
     return () => window.clearTimeout(t);
   }, [fitView]);
+
+  // The review drawer widens the side column: refit so nothing hides behind it.
+  useEffect(() => {
+    const t = window.setTimeout(() => fitView({ padding: 0.2, duration: 300 }), 260);
+    return () => window.clearTimeout(t);
+  }, [reviewOpen, fitView]);
 
   // ---- Graph editing ---------------------------------------------------------------
   const loadGraph = useCallback(
@@ -182,6 +191,26 @@ function Workbench() {
   const restoreAll = () =>
     setNodes((ns) => ns.map((n) => (n.data.down ? { ...n, data: { ...n.data, down: false } } : n)));
 
+  const applyOps = useCallback(
+    (ops: PatchOp[]) => {
+      const next = applyPatch(toSimGraph(nodes, edges), ops);
+      const rf = fromSimGraph(next);
+      const touched = new Set(ops.flatMap((o) => (o.op === "add" ? [o.node.id] : o.op === "update" ? [o.id] : [])));
+      setNodes(rf.nodes.map((n) => ({ ...n, selected: false, className: touched.has(n.id) ? "just-fixed" : undefined })));
+      setEdges(rf.edges);
+      setPresetId(null);
+    },
+    [nodes, edges, setNodes, setEdges],
+  );
+
+  const focusNodes = useCallback(
+    (ids: string[]) => {
+      setNodes((ns) => ns.map((n) => ({ ...n, selected: ids.includes(n.id) })));
+      window.setTimeout(() => fitView({ nodes: ids.map((id) => ({ id })), padding: 0.6, duration: 400, maxZoom: 1.2 }), 30);
+    },
+    [setNodes, fitView],
+  );
+
   const selected = nodes.find((n) => n.selected) ?? null;
   const preset = presetId ? presetById(presetId) : undefined;
   const ctx = useMemo(() => ({ result, reducedMotion }), [result, reducedMotion]);
@@ -219,6 +248,9 @@ function Workbench() {
                 Restore all components
               </button>
             )}
+            <button type="button" className="btn btn--primary" onClick={() => setReviewOpen(true)} disabled={nodes.length === 0}>
+              Review architecture
+            </button>
             <button
               type="button"
               className="btn btn--warn"
@@ -286,6 +318,16 @@ function Workbench() {
             </div>
           )}
         </aside>
+
+        <AnalyzeDrawer
+          open={reviewOpen}
+          onClose={() => setReviewOpen(false)}
+          graph={graph}
+          graphKey={key}
+          result={result}
+          onApply={applyOps}
+          onFocus={focusNodes}
+        />
 
         <SummaryBar result={result} labelOf={labelOf} onSelect={selectNode} />
       </div>

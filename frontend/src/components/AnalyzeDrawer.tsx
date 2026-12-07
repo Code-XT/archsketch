@@ -1,0 +1,179 @@
+"use client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { auditGraph, type Severity } from "@/engine/audit";
+import { validateOps, type GraphFix, type PatchOp } from "@/engine/patch";
+import type { SimGraph, SimResult } from "@/engine/types";
+import type { CritiqueResponse } from "@/server/critic";
+
+const SEVERITY_LABEL: Record<Severity, string> = { critical: "Critical", warning: "Warning", info: "Suggestion" };
+
+interface Props {
+  open: boolean;
+  onClose: () => void;
+  graph: SimGraph;
+  graphKey: string;
+  result: SimResult;
+  onApply: (ops: PatchOp[]) => void;
+  onFocus: (ids: string[]) => void;
+}
+
+function FindingCard({
+  severity,
+  title,
+  detail,
+  fix,
+  nodeIds,
+  graph,
+  onApply,
+  onFocus,
+}: {
+  severity: Severity;
+  title: string;
+  detail: string;
+  fix?: GraphFix;
+  nodeIds?: string[];
+  graph: SimGraph;
+  onApply: (ops: PatchOp[]) => void;
+  onFocus: (ids: string[]) => void;
+}) {
+  // Re-validate against the current graph: the design may have changed since the review.
+  const ops = fix ? validateOps(graph, fix.ops) : null;
+  return (
+    <li className={`finding finding--${severity}`}>
+      <div className="finding__sev">{SEVERITY_LABEL[severity]}</div>
+      <h4 className="finding__title">{title}</h4>
+      <p className="finding__detail">{detail}</p>
+      <div className="finding__actions">
+        {fix && (
+          <button
+            type="button"
+            className="btn btn--sm btn--primary"
+            disabled={!ops}
+            title={ops ? undefined : "The design changed since this review; re-run it to get a fresh fix."}
+            onClick={() => ops && onApply(ops)}
+          >
+            Auto-fix: {fix.label}
+          </button>
+        )}
+        {nodeIds && nodeIds.length > 0 && (
+          <button type="button" className="btn btn--sm btn--ghost" onClick={() => onFocus(nodeIds)}>
+            Show on canvas
+          </button>
+        )}
+      </div>
+    </li>
+  );
+}
+
+export function AnalyzeDrawer({ open, onClose, graph, graphKey, result, onApply, onFocus }: Props) {
+  const audit = useMemo(() => (open ? auditGraph(graph, result) : null), [open, graph, result]);
+  const [ai, setAi] = useState<{ review: CritiqueResponse; key: string } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [providers, setProviders] = useState<{ groq: boolean; gemini: boolean } | null>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    closeRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    if (!providers)
+      fetch("/api/critique")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j) => j && setProviders(j.providers))
+        .catch(() => setProviders({ groq: false, gemini: false }));
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose, providers]);
+
+  const runAi = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/critique", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ graph }),
+      });
+      const j = await res.json();
+      if (!res.ok) throw new Error(j.error ?? `Review failed (${res.status}).`);
+      setAi({ review: j as CritiqueResponse, key: graphKey });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Review failed.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const hasKey = providers && (providers.groq || providers.gemini);
+  const stale = ai && ai.key !== graphKey;
+
+  return (
+    <aside className={`drawer ${open ? "is-open" : ""}`} aria-label="Architecture review" aria-hidden={!open} inert={!open}>
+      <header className="drawer__head">
+        <h2>Architecture review</h2>
+        <button ref={closeRef} type="button" className="btn btn--sm btn--ghost" onClick={onClose}>
+          Close
+        </button>
+      </header>
+
+      {audit && (
+        <>
+          <section className="drawer__score" aria-label="Score">
+            <span className={`grade grade--${audit.grade}`}>{audit.grade}</span>
+            <div>
+              <p className="drawer__score-num">{audit.score} / 100</p>
+              <p className="drawer__muted">
+                Offline audit: SPOF chaos probe, saturation, caching, write path, rate limiting and queue health. Updates live as you edit.
+              </p>
+            </div>
+          </section>
+
+          {audit.findings.length === 0 ? (
+            <p className="drawer__empty">No issues under the current load. Spike traffic or kill a component and look again.</p>
+          ) : (
+            <ul className="findings">
+              {audit.findings.map((f) => (
+                <FindingCard key={f.id} {...f} graph={graph} onApply={onApply} onFocus={onFocus} />
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+
+      <section className="drawer__ai" aria-label="AI review">
+        <h3>Deep review with AI</h3>
+        <p className="drawer__muted">
+          {hasKey
+            ? `Sends this topology and its simulated metrics to ${providers!.groq ? "Groq" : "Gemini"} (free tier) for scaling advice and fixes. Every suggested change is validated before you can apply it.`
+            : "No GROQ_API_KEY or GEMINI_API_KEY is configured on this deployment, so the review falls back to the offline audit."}
+        </p>
+        <button type="button" className="btn btn--primary" onClick={runAi} disabled={loading}>
+          {loading ? "Reviewing…" : ai ? "Run the review again" : "Run AI review"}
+        </button>
+        {error && (
+          <p className="drawer__error" role="alert">
+            {error}
+          </p>
+        )}
+        {ai && (
+          <div className="ai-result" aria-live="polite">
+            <p className="ai-result__source">
+              {ai.review.source === "offline" ? "Offline audit" : `Reviewed by ${ai.review.source === "groq" ? "Groq" : "Gemini"} (${ai.review.model})`}
+              {stale && <span className="ai-result__stale"> (the design changed since this review)</span>}
+            </p>
+            {ai.review.notice && <p className="drawer__muted">{ai.review.notice}</p>}
+            <p className="ai-result__summary">{ai.review.summary}</p>
+            {ai.review.source !== "offline" && (
+              <ul className="findings">
+                {ai.review.recommendations.map((r, i) => (
+                  <FindingCard key={i} {...r} graph={graph} onApply={onApply} onFocus={onFocus} />
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </section>
+    </aside>
+  );
+}
