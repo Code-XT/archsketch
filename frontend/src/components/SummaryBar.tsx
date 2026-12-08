@@ -47,7 +47,9 @@ export function SummaryBar({
         <span className="metric__label">Bottleneck</span>
         {showBottleneck ? (
           <button type="button" className="metric__link" onClick={() => onSelect(bottleneck.id)}>
-            {labelOf(bottleneck.id)} at {fmtPct(Math.min(bottleneck.demand, 9.99), 0)}
+            {bottleneck.queue && bottleneck.queue.growthRps > 0.5
+              ? `${labelOf(bottleneck.id)} backlog growing`
+              : `${labelOf(bottleneck.id)} at ${fmtPct(Math.min(bottleneck.demand, 9.99), 0)}`}
           </button>
         ) : (
           <span className="metric__value metric__value--quiet">None under this load</span>

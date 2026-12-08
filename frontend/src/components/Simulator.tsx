@@ -17,8 +17,10 @@ import {
 import { SPECS } from "@/engine/catalog";
 import { applyPatch, type PatchOp } from "@/engine/patch";
 import { PRESETS, presetById } from "@/engine/presets";
+import { decodeGraph } from "@/engine/share";
 import { emptyState, simulate, stepState } from "@/engine/simulate";
 import type { NodeKind, SimGraph, SimState } from "@/engine/types";
+import { loadRoom, roomsEnabled } from "@/lib/rooms";
 import { fromSimGraph, newId, structuralKey, toSimGraph, type ArchData, type ArchNode, type FlowEdge } from "@/lib/graph";
 import { AnalyzeDrawer } from "./AnalyzeDrawer";
 import { ArchNodeView, STATUS_COLOR } from "./ArchNodeView";
@@ -27,6 +29,7 @@ import { ChaosControls } from "./ChaosControls";
 import { CostBreakdown } from "./CostBreakdown";
 import { Inspector } from "./Inspector";
 import { DRAG_MIME, Palette } from "./Palette";
+import { ShareMenu } from "./ShareMenu";
 import { SimContext } from "./SimContext";
 import { SummaryBar } from "./SummaryBar";
 
@@ -65,6 +68,7 @@ function Workbench() {
   const [simState, setSimState] = useState<SimState>(emptyState);
   const [simSeconds, setSimSeconds] = useState(0);
   const [reviewOpen, setReviewOpen] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const reducedMotion = usePrefersReducedMotion();
   const { screenToFlowPosition, fitView, getViewport } = useReactFlow();
   const wrapper = useRef<HTMLDivElement>(null);
@@ -114,6 +118,27 @@ function Workbench() {
     },
     [setNodes, setEdges, fitView],
   );
+
+  // Open a shared design from #g=… (URL-encoded) or ?room=… (server-persisted).
+  useEffect(() => {
+    const hash = new URLSearchParams(window.location.hash.slice(1)).get("g");
+    const room = new URLSearchParams(window.location.search).get("room");
+    if (hash) {
+      decodeGraph(hash).then((g) =>
+        g ? loadGraph(g, null) : setNotice("This share link is damaged or from an incompatible version. Showing a preset instead."),
+      );
+    } else if (room) {
+      if (!roomsEnabled) setNotice("Room links need the ArchSketch API, which this deployment does not have.");
+      else
+        loadRoom(room)
+          .then((g) => (g ? loadGraph(g, null) : setNotice("That room does not exist or could not be read.")))
+          .catch(() => setNotice("The room server could not be reached."));
+    }
+  }, [loadGraph]);
+
+  const live2 = useRef({ nodes, edges });
+  live2.current = { nodes, edges };
+  const getGraph = useCallback(() => toSimGraph(live2.current.nodes, live2.current.edges), []);
 
   const updateNode = useCallback(
     (id: string, patch: Partial<ArchData>) =>
@@ -243,13 +268,14 @@ function Workbench() {
             </button>
           </div>
           <div className="topbar__actions">
+            <ShareMenu getGraph={getGraph} />
             {anyDown && (
               <button type="button" className="btn btn--ghost" onClick={restoreAll}>
-                Restore all components
+                Restore all
               </button>
             )}
             <button type="button" className="btn btn--primary" onClick={() => setReviewOpen(true)} disabled={nodes.length === 0}>
-              Review architecture
+              Review
             </button>
             <button
               type="button"
@@ -258,7 +284,7 @@ function Workbench() {
               disabled={clients.length === 0}
               onClick={toggleFlashSale}
             >
-              {flashSale ? "End flash sale" : "Flash sale: 5× traffic"}
+              {flashSale ? "End flash sale" : "Flash sale 5×"}
             </button>
           </div>
         </header>
@@ -293,6 +319,14 @@ function Workbench() {
               maskColor="rgba(13, 24, 38, 0.75)"
             />
           </ReactFlow>
+          {notice && (
+            <div className="canvas__notice" role="alert">
+              <p>{notice}</p>
+              <button type="button" className="btn btn--sm btn--ghost" onClick={() => setNotice(null)}>
+                Dismiss
+              </button>
+            </div>
+          )}
           {nodes.length === 0 && (
             <div className="canvas__empty">
               <p>Drag a Client Traffic node from the left to start, then connect components by dragging between their handles.</p>
