@@ -1,0 +1,98 @@
+package graph
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+)
+
+func parse(t *testing.T, s string) Graph {
+	t.Helper()
+	var g Graph
+	if err := json.Unmarshal([]byte(s), &g); err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+func codes(r Report) map[string]int {
+	m := map[string]int{}
+	for _, is := range r.Issues {
+		m[is.Code]++
+	}
+	return m
+}
+
+const monolith = `{"nodes":[
+ {"id":"clients","kind":"client","label":"Web","config":{"rps":5000,"readRatio":0.8}},
+ {"id":"app","kind":"app","label":"Monolith","config":{"instances":1,"tier":"large"}},
+ {"id":"db","kind":"db_primary","label":"Postgres","config":{"tier":"small"}}],
+ "edges":[{"source":"clients","target":"app"},{"source":"app","target":"db"}]}`
+
+func TestValidPreset(t *testing.T) {
+	r := Validate(parse(t, monolith))
+	if !r.Valid || len(r.Issues) != 0 {
+		t.Fatalf("expected clean report, got %+v", r.Issues)
+	}
+	if r.Stats.Nodes != 3 || r.Stats.Edges != 2 || r.Stats.Clients != 1 || r.Stats.ByKind["app"] != 1 {
+		t.Fatalf("bad stats %+v", r.Stats)
+	}
+}
+
+func TestStructuralErrors(t *testing.T) {
+	r := Validate(parse(t, `{"nodes":[
+	 {"id":"a","kind":"app"},{"id":"a","kind":"app"},
+	 {"id":"bad id","kind":"app"},{"id":"m","kind":"mainframe"},
+	 {"id":"c","kind":"client"}],
+	 "edges":[{"source":"a","target":"c"}]}`))
+	if r.Valid {
+		t.Fatal("expected invalid")
+	}
+	c := codes(r)
+	for _, want := range []string{"duplicate_id", "bad_id", "unknown_kind", "edge_into_client"} {
+		if c[want] == 0 {
+			t.Errorf("missing %s in %v", want, c)
+		}
+	}
+}
+
+func TestTopologyWarnings(t *testing.T) {
+	r := Validate(parse(t, `{"nodes":[
+	 {"id":"c","kind":"client","config":{"rps":999999}},
+	 {"id":"a","kind":"app"},{"id":"b","kind":"app"},{"id":"lonely","kind":"cache"}],
+	 "edges":[{"source":"c","target":"a"},{"source":"a","target":"b"},{"source":"b","target":"a"},
+	          {"source":"a","target":"a"},{"source":"a","target":"ghost"},{"source":"c","target":"a"}]}`))
+	if !r.Valid {
+		t.Fatalf("warnings must not invalidate: %+v", r.Issues)
+	}
+	c := codes(r)
+	for _, want := range []string{"cycle", "self_loop", "dangling_edge", "orphan", "config_out_of_range"} {
+		if c[want] != 1 {
+			t.Errorf("want one %s, got %v", want, c)
+		}
+	}
+	if r.Stats.Edges != 3 {
+		t.Errorf("duplicate edge should be counted once, got %d", r.Stats.Edges)
+	}
+}
+
+func TestLimitsAndBadConfig(t *testing.T) {
+	g := Graph{}
+	for i := 0; i <= MaxNodes; i++ {
+		g.Nodes = append(g.Nodes, Node{ID: fmt.Sprintf("n%d", i), Kind: "app"})
+	}
+	if Validate(g).Valid {
+		t.Fatal("expected node limit error")
+	}
+	r := Validate(parse(t, `{"nodes":[{"id":"c","kind":"client","config":{"rps":"lots"}}],"edges":[]}`))
+	if r.Valid || codes(r)["bad_config"] != 1 {
+		t.Fatalf("expected bad_config error, got %+v", r.Issues)
+	}
+}
+
+func TestNoClient(t *testing.T) {
+	r := Validate(parse(t, `{"nodes":[{"id":"a","kind":"app"}],"edges":[]}`))
+	if codes(r)["no_client"] != 1 {
+		t.Fatalf("expected no_client warning: %+v", r.Issues)
+	}
+}
