@@ -1,0 +1,34 @@
+# Full stack: Next.js UI + AI critic route on :3000, Go rooms/validation API on :8080.
+#   cp frontend/.env.example .env   # optionally add GROQ_API_KEY / GEMINI_API_KEY
+#   docker compose up --build
+services:
+  api:
+    build: ./backend
+    environment:
+      ALLOWED_ORIGINS: http://localhost:3000
+      WRITES_PER_MIN: "30"
+    volumes:
+      - rooms:/data
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        # Baked into the client bundle: the browser calls the API directly.
+        NEXT_PUBLIC_ROOMS_API_URL: http://localhost:8080
+    environment:
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  rooms:
