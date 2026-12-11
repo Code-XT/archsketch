@@ -20,6 +20,7 @@ var ErrNotFound = errors.New("room not found")
 type Store interface {
 	Save(ctx context.Context, doc []byte) (string, error)
 	Load(ctx context.Context, id string) ([]byte, error)
+	Count(ctx context.Context) (int, error)
 	Close() error
 }
 
@@ -90,6 +91,12 @@ func (s *SQLite) Load(ctx context.Context, id string) ([]byte, error) {
 	return []byte(doc), nil
 }
 
+func (s *SQLite) Count(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM rooms`).Scan(&n)
+	return n, err
+}
+
 func (s *SQLite) Close() error { return s.db.Close() }
 
 // Memory is an in-process Store for tests and ephemeral deployments.
@@ -119,6 +126,12 @@ func (m *Memory) Load(_ context.Context, id string) ([]byte, error) {
 		return nil, ErrNotFound
 	}
 	return doc, nil
+}
+
+func (m *Memory) Count(_ context.Context) (int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.rooms), nil
 }
 
 func (m *Memory) Close() error { return nil }

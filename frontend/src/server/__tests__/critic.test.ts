@@ -121,6 +121,14 @@ describe("sanitizeGraph", () => {
     expect(g.edges).toHaveLength(1);
   });
 
+  it("survives prototype-named config keys", () => {
+    const g = sanitizeGraph(
+      JSON.parse('{"nodes":[{"id":"a","kind":"app","config":{"constructor":1,"__proto__":{"x":1},"toString":"y"}}],"edges":[]}'),
+    )!;
+    expect(g.nodes[0].config).toEqual({ instances: 2, tier: "medium" });
+    expect(({} as Record<string, unknown>).x).toBeUndefined();
+  });
+
   it("rejects unknown kinds, bad ids, duplicates and oversized graphs", () => {
     expect(sanitizeGraph({ nodes: [{ id: "x", kind: "mainframe" }], edges: [] })).toBeNull();
     expect(sanitizeGraph({ nodes: [{ id: "a b", kind: "app" }], edges: [] })).toBeNull();

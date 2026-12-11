@@ -249,3 +249,59 @@ func truncate(s string, n int) string {
 	}
 	return string(r[:n]) + "…"
 }
+
+// configKeys lists every configurable field per kind (numeric, boolean and enum).
+var configKeys = map[string][]string{
+	"client":         {"rps", "readRatio", "payloadKb"},
+	"cdn":            {"hitRate"},
+	"gateway":        {"rateLimit", "limitRps"},
+	"lb":             {"algorithm"},
+	"app":            {"instances", "tier"},
+	"queue":          {"brokers", "deadLetter", "retentionHours"},
+	"worker":         {"instances", "tier", "failureRate"},
+	"cache":          {"hitRate", "ttlSec", "tier", "replicas"},
+	"db_primary":     {"tier", "standby", "storageGb"},
+	"db_replica":     {"tier"},
+	"object_storage": {"share", "storedGb"},
+}
+
+// Normalize returns the document as it should be stored: unknown config keys
+// dropped, labels truncated, and dangling, self-looping or duplicate edges
+// removed. Call it only on documents that passed Validate.
+func Normalize(g Graph) Graph {
+	out := Graph{Nodes: make([]Node, 0, len(g.Nodes)), Edges: make([]Edge, 0, len(g.Edges))}
+	known := map[string]bool{}
+	for _, n := range g.Nodes {
+		cfg := map[string]json.RawMessage{}
+		for _, k := range configKeys[n.Kind] {
+			if v, ok := n.Config[k]; ok && len(v) <= 64 {
+				cfg[k] = v
+			}
+		}
+		n.Config = cfg
+		n.Label = truncateRunes(n.Label, MaxLabelLen)
+		known[n.ID] = true
+		out.Nodes = append(out.Nodes, n)
+	}
+	seen := map[string]bool{}
+	for _, e := range g.Edges {
+		key := e.Source + "\x00" + e.Target
+		if !known[e.Source] || !known[e.Target] || e.Source == e.Target || seen[key] {
+			continue
+		}
+		if !idRE.MatchString(e.ID) && len(e.ID) > 0 {
+			e.ID = ""
+		}
+		seen[key] = true
+		out.Edges = append(out.Edges, e)
+	}
+	return out
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}

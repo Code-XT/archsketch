@@ -4,7 +4,7 @@
  * output can only ever add known component kinds, touch existing ids and set
  * in-range config values.
  */
-import { isNodeKind, sanitizeConfig, SPECS } from "./catalog";
+import { isConfigKey, isNodeKind, sanitizeConfig, SPECS } from "./catalog";
 import type { NodeKind, SimGraph, SimNode, XY } from "./types";
 
 export type PatchOp =
@@ -41,8 +41,9 @@ export function validateOps(graph: SimGraph, raw: unknown): PatchOp[] | null {
         const op: PatchOp = { op: "update", id: o.id };
         if (o.label !== undefined) op.label = cleanLabel(o.label, o.id);
         if (o.config !== undefined) {
-          if (!o.config || typeof o.config !== "object" || Array.isArray(o.config)) return null;
-          op.config = o.config as Record<string, unknown>;
+          const config = pickConfig(kinds.get(o.id)!, o.config);
+          if (!config) return null;
+          op.config = config;
         }
         if (o.down !== undefined) {
           if (typeof o.down !== "boolean") return null;
@@ -58,10 +59,12 @@ export function validateOps(graph: SimGraph, raw: unknown): PatchOp[] | null {
         if (!isNodeKind(n.kind)) return null;
         if (kinds.size >= MAX_NODES) return null;
         kinds.set(n.id, n.kind);
-        const config =
-          n.config && typeof n.config === "object" && !Array.isArray(n.config)
-            ? (n.config as Record<string, unknown>)
-            : undefined;
+        let config: Record<string, unknown> | undefined;
+        if (n.config !== undefined) {
+          const picked = pickConfig(n.kind, n.config);
+          if (!picked) return null;
+          config = picked;
+        }
         out.push({ op: "add", node: { id: n.id, kind: n.kind, label: cleanLabel(n.label, SPECS[n.kind].title), config } });
         break;
       }
@@ -77,6 +80,14 @@ export function validateOps(graph: SimGraph, raw: unknown): PatchOp[] | null {
         return null;
     }
   }
+  return out;
+}
+
+/** Keeps only known config fields of `kind`; null if the value is not a plain object. */
+function pickConfig(kind: NodeKind, raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (isConfigKey(kind, k)) out[k] = v;
   return out;
 }
 

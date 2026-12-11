@@ -7,6 +7,7 @@
 //	ALLOWED_ORIGINS  comma-separated CORS origins (default http://localhost:3000)
 //	WRITES_PER_MIN   POST requests per client IP per minute (default 30)
 //	TRUST_PROXY      "true" to take the client IP from X-Forwarded-For
+//	MAX_ROOMS        maximum number of stored rooms (default 100000)
 package main
 
 import (
@@ -55,10 +56,12 @@ func main() {
 	defer st.Close()
 
 	writes, _ := strconv.Atoi(env("WRITES_PER_MIN", "30"))
+	maxRooms, _ := strconv.Atoi(env("MAX_ROOMS", "100000"))
 	srv := server.New(st, server.Config{
 		AllowedOrigins:  strings.Split(env("ALLOWED_ORIGINS", "http://localhost:3000"), ","),
 		WritesPerMinute: writes,
 		TrustProxy:      env("TRUST_PROXY", "false") == "true",
+		MaxRooms:        maxRooms,
 	}, log)
 
 	httpServer := &http.Server{

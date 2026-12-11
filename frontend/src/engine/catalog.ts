@@ -264,8 +264,9 @@ export function sanitizeConfig<K extends NodeKind>(
   if (!input || typeof input !== "object") return out as unknown as NodeConfigMap[K];
   const rules = CONFIG_RULES[kind] as Record<string, FieldRule>;
   for (const [key, raw] of Object.entries(input as Record<string, unknown>)) {
+    // Own properties only: keys like "constructor" or "__proto__" must not resolve to Object.prototype.
+    if (!Object.hasOwn(rules, key)) continue;
     const rule = rules[key];
-    if (!rule) continue;
     if (rule.type === "number") {
       const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : NaN;
       if (!Number.isFinite(n)) continue;
@@ -279,6 +280,11 @@ export function sanitizeConfig<K extends NodeKind>(
     }
   }
   return out as unknown as NodeConfigMap[K];
+}
+
+/** True if `key` is a configurable field of `kind`. */
+export function isConfigKey(kind: NodeKind, key: string): boolean {
+  return Object.hasOwn(CONFIG_RULES[kind], key);
 }
 
 export function nextTier(t: Tier): Tier | null {

@@ -33,6 +33,8 @@ type Config struct {
 	WritesPerMinute int
 	// TrustProxy uses the first X-Forwarded-For hop as the client IP (only behind a trusted proxy).
 	TrustProxy bool
+	// MaxRooms caps the number of stored rooms (disk-fill protection).
+	MaxRooms int
 }
 
 type Server struct {
@@ -45,6 +47,9 @@ type Server struct {
 func New(st store.Store, cfg Config, log *slog.Logger) *Server {
 	if cfg.WritesPerMinute <= 0 {
 		cfg.WritesPerMinute = 30
+	}
+	if cfg.MaxRooms <= 0 {
+		cfg.MaxRooms = 100_000
 	}
 	return &Server{store: st, cfg: cfg, limiter: newLimiter(cfg.WritesPerMinute, time.Minute), log: log}
 }
@@ -102,8 +107,15 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "architecture failed validation", "issues": report.Issues})
 		return
 	}
-	// Re-encode from the typed struct so unknown top-level fields are never stored.
-	doc, err := json.Marshal(g)
+	if n, err := s.store.Count(r.Context()); err != nil || n >= s.cfg.MaxRooms {
+		if err != nil {
+			s.log.Error("count rooms", "err", err)
+		}
+		writeError(w, http.StatusInsufficientStorage, "room storage is full; use a copy-link share instead")
+		return
+	}
+	// Store the normalised, re-encoded document: unknown fields and config keys never reach disk.
+	doc, err := json.Marshal(graph.Normalize(*g))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not encode document")
 		return

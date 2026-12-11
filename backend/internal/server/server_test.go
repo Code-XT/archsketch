@@ -171,3 +171,26 @@ func TestLimiterWindowAndForwardedFor(t *testing.T) {
 		t.Fatal("must use X-Forwarded-For when trusted")
 	}
 }
+
+func TestRoomIsNormalisedAndQuotaEnforced(t *testing.T) {
+	st := store.NewMemory()
+	srv := New(st, Config{MaxRooms: 1}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	body := `{"graph":{"nodes":[{"id":"a","kind":"app","label":"` + strings.Repeat("L", 100) +
+		`","config":{"instances":2,"blob":"` + strings.Repeat("x", 1000) + `"}}],"edges":[{"source":"a","target":"ghost"}]}}`
+	res := post(t, ts.URL+"/api/rooms", body)
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("create: %d", res.StatusCode)
+	}
+	var created struct{ ID string }
+	json.NewDecoder(res.Body).Decode(&created)
+	stored, _ := st.Load(t.Context(), created.ID)
+	if strings.Contains(string(stored), "blob") || strings.Contains(string(stored), "ghost") || strings.Contains(string(stored), strings.Repeat("L", 41)) {
+		t.Fatalf("stored document not normalised: %s", stored)
+	}
+	if res := post(t, ts.URL+"/api/rooms", doc); res.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("quota: want 507, got %d", res.StatusCode)
+	}
+}

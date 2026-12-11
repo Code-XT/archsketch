@@ -34,6 +34,7 @@ export interface AuditReport {
 const PENALTY: Record<Severity, number> = { critical: 18, warning: 7, info: 2 };
 const SEVERITY_ORDER: Record<Severity, number> = { critical: 0, warning: 1, info: 2 };
 const TARGET_UTIL = 0.65;
+export const MAX_SPOF_PROBES = 40;
 const pct = (f: number) => `${Math.round(f * 100)}%`;
 const rps = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : `${Math.round(n)}`);
 
@@ -142,9 +143,12 @@ export function auditGraph(graph: SimGraph, result: SimResult = simulate(graph))
 
   // ---- 1. Single points of failure (chaos probe) ---------------------------------
   if (result.summary.offeredRps > 0) {
-    for (const n of graph.nodes) {
-      if (n.down || SPECS[n.kind].managed || n.kind === "client") continue;
-      if (result.nodes[n.id]?.inRps === 0) continue;
+    // Each probe is a full re-simulation; bound the work to the busiest components.
+    const candidates = graph.nodes
+      .filter((n) => !n.down && !SPECS[n.kind].managed && n.kind !== "client" && (result.nodes[n.id]?.inRps ?? 0) > 0)
+      .sort((a, b) => result.nodes[b.id].inRps - result.nodes[a.id].inRps)
+      .slice(0, MAX_SPOF_PROBES);
+    for (const n of candidates) {
       const probe = simulate({ ...graph, nodes: graph.nodes.map((m) => (m.id === n.id ? ({ ...m, down: true } as SimNode) : m)) });
       const impact = baseline - probe.summary.successRate;
       if (impact <= 0.01) continue;

@@ -196,4 +196,16 @@ describe("validateOps (untrusted fixes)", () => {
   ])("rejects %s", (_name, raw) => {
     expect(validateOps(g, raw)).toBeNull();
   });
+
+  it.each(["constructor", "__proto__", "toString", "hasOwnProperty"])(
+    "ignores the prototype key %s instead of throwing",
+    (key) => {
+      const raw = JSON.parse(`[{"op":"update","id":"db","config":{"${key}":"x","tier":"large"}}]`);
+      const ops = validateOps(g, raw)!;
+      expect(ops).not.toBeNull();
+      const out = applyPatch(g, ops);
+      expect(out.nodes.find((n) => n.id === "db")!.config).toMatchObject({ tier: "large" });
+      expect(Object.hasOwn(out.nodes.find((n) => n.id === "db")!.config, key)).toBe(false);
+    },
+  );
 });
