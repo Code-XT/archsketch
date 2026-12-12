@@ -1,0 +1,135 @@
+# ArchSketch
+
+Sketch a distributed system, push traffic through it and watch it break.
+
+ArchSketch is a system design simulator, capacity planner and architecture critic that runs in the browser. Drag components onto a canvas, wire them together and set the load. A deterministic queueing model then shows you, live, which component saturates first, how latency builds up, what a component outage cascades into and what it all costs per month.
+
+![The naive monolith preset under review: grade F, the database is the bottleneck](docs/screenshot.png)
+
+## What you can do
+
+- **Start from a real architecture in one click.** There are three presets:
+  - *Naive Monolith*: one app server and one Postgres. It runs hot at 5k RPS and starts dropping requests past ~5.5k.
+  - *URL Shortener / Read-Heavy Feed*: 100k RPS through a CDN, a least-connections LB, an app cluster, Redis and two replicas.
+  - *Event-Driven Payments & Webhooks*: API gateway, Kafka, idempotent workers, a ledger DB and a dead-letter queue.
+- **Build your own** from 11 components: clients (100 to 200k RPS, read/write mix), CDN, API gateway with rate limiting, load balancer (round-robin or least-connections), app servers (count and size), Kafka, worker pools, Redis (hit rate, TTL, replicas), Postgres primary (with optional Multi-AZ standby), read replicas and object storage.
+- **Watch traffic.** Particles flow along every connection. Green means under 50 ms downstream, amber 50–250 ms or a component near capacity, red over 250 ms or requests being dropped. Particle density follows RPS and speed follows latency.
+- **Break things.** Select a component and choose *Simulate outage*, or spike any client 5× (*Flash sale 5×* spikes all of them). Load balancers route around dead backends. Reads fall back from replicas to the primary. A dead cache stampedes the database. A queue soaks up a spike while its backlog grows and then drains over simulated time.
+- **See the bill.** A monthly cost estimate is split into compute, managed DB, cache, messaging, network and storage, with line items.
+- **Get a review.** *Review* grades the design with an offline audit. Each finding comes with a one-click **auto-fix** that mutates the graph, such as adding a cache, buffering writes through Kafka, enabling a standby or scaling a pool. *Run AI review* sends the topology and its simulated metrics to Groq or Gemini on their free tiers for deeper advice. Without an API key it falls back to the offline audit.
+- **Share.** *Copy link* compresses the whole design (topology, configs, chaos state and layout) into the URL, so nothing is uploaded. With the Go API deployed you can also save a short `?room=` link.
+
+![A 5× flash sale on the payments pipeline: the API stays at 100% success while Kafka builds a backlog](docs/flash-sale.png)
+
+## How the simulator works
+
+The engine (`frontend/src/engine/`) is pure, dependency-free TypeScript: same graph in, same numbers out. It is fast enough to re-run on every edit and on every 250 ms tick.
+
+1. **Flow propagation.** Requests are split into four classes: `read`, `write`, `async` (queue consumption) and `repl` (replication). They are pushed from clients through the graph in topological order, and each kind of component routes them:
+   - A CDN serves `hitRate` of reads at the edge.
+   - A gateway admits up to `limitRps` and rejects the rest with 429.
+   - A load balancer splits evenly (round-robin) or by capacity (least-connections) across healthy targets.
+   - App servers use **cache-aside** (a Redis lookup, then misses go to replicas, then to the primary) and send writes to a queue if one is connected, otherwise to the primary. Caches also get invalidations.
+   - Primaries replicate every write to their replicas.
+   - Queues are consumed by their workers. Workers write to the primary and send `failureRate` of messages to a DLQ.
+   - Cycles are detected and ignored.
+2. **Each component is an M/M/c station.** With `c` servers (threads, connections or partitions) and per-class service times, the offered load is `a = Σ λₖ·sₖ` Erlangs and utilisation is `ρ = a/c`. The Erlang C probability of waiting is computed with the stable Erlang-B recurrence. Because the conditional wait is exponential, P(W > t) = C·e^(−(cμ−λ)t), and that gives closed-form p50 and p99 waits. Above capacity the component serves `c/a` of what arrives, drops the rest, and adds a timeout penalty to its latency.
+3. **Backward pass.** End-to-end latency is `own + Σ fraction × downstream`, with p99 composed from the variance of each hop. Failure probability is `drop + (1 − drop) × downstream`. Queue and replication edges are async boundaries: producers only pay for the enqueue.
+4. **Queue dynamics.** Consumers pull at their full capacity. A queue's backlog grows by `inflow − consumption` per simulated second, five simulated seconds per UI tick, and drains at full consumer capacity once the inflow drops.
+
+Capacity per component, from `frontend/src/engine/catalog.ts` (servers × 1/service time):
+
+| Component | Small | Medium | Large | XLarge |
+| --- | --- | --- | --- | --- |
+| App server, per instance (4 ms reads, 6 ms writes) | 2k rps | 4k | 8k | 16k |
+| Worker, per instance (25 ms per message) | 160 msg/s | 320 | 640 | 1.3k |
+| Postgres (40–320 connections; 6 ms reads, 15 ms writes) | 6.7k reads or 2.7k writes | 13k / 5.3k | 27k / 11k | 53k / 21k |
+| Redis, per node (replicas add nodes) | 50k ops/s | 100k | 200k | 400k |
+| Kafka, per broker | 33k msg/s | | | |
+
+The CDN, gateway, load balancer and object storage are modelled as managed services that scale out without limit. They add latency, and the gateway can rate-limit.
+
+Costs are rounded on-demand list prices at 730 h/month. Request-priced items (gateway, CDN, LB capacity units, S3 requests, egress) assume average traffic is 30% of the simulated peak.
+
+This is a teaching model, not a benchmark. Its numbers are internally consistent order-of-magnitude figures, which is enough to show *why* a design breaks and what fixes it.
+
+### The offline audit
+
+`frontend/src/engine/audit.ts` runs these checks:
+
+- **Single points of failure, found by a chaos probe.** Every component is killed in turn and the graph is re-simulated. If success drops by more than 1% and the component has no internal redundancy (2+ instances, a standby, a replica or a 3-broker quorum), it is a SPOF. This catches graph cut-vertices *and* load-bearing components, such as a cache whose loss would stampede the DB.
+- **Capacity:** saturation (over 85%), overload, read-heavy databases with no cache, synchronous write bottlenecks, reads on a replica-less primary, queues falling behind or without consumers.
+- **Missing protection:** workers with no dead-letter queue, no rate limiter in front of a busy client, round-robin over uneven pools, read-heavy global traffic with no CDN.
+- **Hygiene:** cycles, offline components, orphans.
+
+Fixes are declarative patch ops (`update` / `add` / `connect` / `disconnect`). The validator that guards them also guards LLM output: only known kinds, existing ids and clamped config values get through.
+
+## Repository layout
+
+```
+frontend/                Next.js 15 (App Router), React 19, @xyflow/react, Tailwind CSS 4
+  src/engine/            simulator, queueing maths, cost model, audit, patch ops, schema, share codec (+ tests)
+  src/server/critic.ts   Groq → Gemini → offline review pipeline (+ tests)
+  src/app/api/critique/  POST /api/critique, GET reports which providers are configured
+  src/components/        canvas, node plates, particle edges, inspector, chaos, review drawer, share menu
+backend/                 Go 1.27 stdlib HTTP API with pure-Go SQLite (modernc.org/sqlite)
+  internal/graph/        server-side schema and topology validation
+  internal/store/        SQLite and in-memory room stores
+  internal/server/       /healthz, /api/validate, /api/rooms, CORS, rate limiting
+docker-compose.yml       web on :3000 and api on :8080
+```
+
+## Running it
+
+You need Node 24 and Go 1.27 or newer.
+
+```bash
+# Frontend (the whole app works without the backend)
+cd frontend
+npm ci
+npm run dev            # http://localhost:3000
+npm test               # 89 Vitest tests: engine, audit, patching, share codec, critic
+npm run build
+
+# Backend (optional: short room links and server-side validation)
+cd backend
+go test ./...
+DATABASE_PATH=./data/archsketch.db ALLOWED_ORIGINS=http://localhost:3000 go run ./cmd/api
+# then start the frontend with NEXT_PUBLIC_ROOMS_API_URL=http://localhost:8080
+
+# Everything in containers
+cp frontend/.env.example .env      # optionally add GROQ_API_KEY / GEMINI_API_KEY
+docker compose up --build
+```
+
+### Configuration
+
+| Variable | Where | Purpose |
+| --- | --- | --- |
+| `GROQ_API_KEY`, `GROQ_MODEL` | frontend (server) | AI review via Groq (default model `llama-3.3-70b-versatile`) |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | frontend (server) | AI review via Gemini, also used as the fallback after Groq (default `gemini-2.5-flash`) |
+| `NEXT_PUBLIC_ROOMS_API_URL` | frontend (build time) | Base URL of the Go API; enables *Save as a short room link* |
+| `PORT`, `DATABASE_PATH` | backend | Listen port (8080); SQLite file, or `memory` |
+| `ALLOWED_ORIGINS` | backend | Comma-separated CORS allow-list |
+| `WRITES_PER_MIN`, `TRUST_PROXY` | backend | Per-IP POST limit (30/min); trust `X-Forwarded-For` only behind your own proxy |
+| `MAX_ROOMS` | backend | Cap on stored rooms (100,000); further saves return 507 |
+| `TRUST_PROXY` | frontend (server) | Set to `true` behind a proxy that overwrites `X-Forwarded-For`. It is automatic on Vercel. Without it, the critic's rate limit is shared by all callers |
+
+Both free tiers are enough: one review is a single request of a few thousand tokens.
+
+### Deploying
+
+- **Vercel:** import the repo and set *Root Directory* to `frontend`. `frontend/vercel.json` gives the critic route a 30 s budget. Add the LLM keys as environment variables.
+- **API:** `backend/Dockerfile` builds a non-root image with a `/data` volume and runs on any container host (Fly.io, Render, Railway, a VM). Set `ALLOWED_ORIGINS` to your Vercel URL, then set `NEXT_PUBLIC_ROOMS_API_URL` on Vercel and redeploy.
+
+## Security notes
+
+- LLM keys stay on the server. The browser only learns *whether* a provider is configured.
+- Every graph from a URL, a room, an API body or an LLM is sanitised: known kinds only, bounded ids and labels, clamped configs, size limits. Share links are size-capped before and after decompression.
+- The critic route re-simulates the graph server-side instead of trusting client metrics. It caps bodies at 256 KB while streaming, so chunked uploads are covered too, and bounds the SPOF probe to the 40 busiest components. It rate-limits at 8 reviews per client and 60 per instance per minute. Client IPs come from proxy headers only on Vercel or with `TRUST_PROXY=true`. The limiter is per instance and best-effort, so use your platform's firewall for hard limits.
+- The Go API caps bodies at 256 KB, rate-limits writes per IP, uses an exact-match CORS allow-list and parameterised SQL, and stores only normalised documents: known config keys, truncated labels, valid edges. A room quota protects the disk.
+- Room ids are random, 10 characters long (about 58 bits), and act as unguessable links. Rooms are public to anyone who has the link and never expire.
+
+## License
+
+MIT

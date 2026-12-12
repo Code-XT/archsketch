@@ -11,3 +11,8 @@ backend/data/
 backend/archsketch-api
 *.db
 .DS_Store
+
+# Local-only discussion notes: never committed
+QUESTIONS_FOR_USER.md
+NOTES*.md
+DISCUSSION*.md
