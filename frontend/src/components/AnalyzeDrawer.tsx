@@ -141,39 +141,51 @@ export function AnalyzeDrawer({ open, onClose, graph, graphKey, result, onApply,
         </>
       )}
 
-      <section className="drawer__ai" aria-label="AI review">
-        <h3>Deep review with AI</h3>
-        <p className="drawer__muted">
-          {hasKey
-            ? `Sends this topology and its simulated metrics to ${providers!.groq ? "Groq" : "Gemini"} (free tier) for scaling advice and fixes. Every suggested change is validated before you can apply it.`
-            : "No GROQ_API_KEY or GEMINI_API_KEY is configured on this deployment, so the review falls back to the offline audit."}
-        </p>
-        <button type="button" className="btn btn--primary" onClick={runAi} disabled={loading}>
-          {loading ? "Reviewing…" : ai ? "Run the review again" : "Run AI review"}
-        </button>
-        {error && (
-          <p className="drawer__error" role="alert">
-            {error}
+      {/* Optional: only offered when the server has an LLM key. Everything above works without one. */}
+      {providers && !hasKey && (
+        <section className="drawer__ai" aria-label="AI review">
+          <h3>AI review (optional)</h3>
+          <p className="drawer__muted">
+            Not enabled on this deployment. Everything above runs offline. To add AI scaling advice, set GROQ_API_KEY or
+            GEMINI_API_KEY on the server.
           </p>
-        )}
-        {ai && (
-          <div className="ai-result" aria-live="polite">
-            <p className="ai-result__source">
-              {ai.review.source === "offline" ? "Offline audit" : `Reviewed by ${ai.review.source === "groq" ? "Groq" : "Gemini"} (${ai.review.model})`}
-              {stale && <span className="ai-result__stale"> (the design changed since this review)</span>}
+        </section>
+      )}
+      {hasKey && (
+        <section className="drawer__ai" aria-label="AI review">
+          <h3>Deep review with AI</h3>
+          <p className="drawer__muted">
+            Sends this topology and its simulated metrics to {providers!.groq ? "Groq" : "Gemini"} (free tier) for scaling advice
+            and fixes. Every suggested change is validated before you can apply it.
+          </p>
+          <button type="button" className="btn btn--primary" onClick={runAi} disabled={loading}>
+            {loading ? "Reviewing…" : ai ? "Run the review again" : "Run AI review"}
+          </button>
+          {error && (
+            <p className="drawer__error" role="alert">
+              {error}
             </p>
-            {ai.review.notice && <p className="drawer__muted">{ai.review.notice}</p>}
-            <p className="ai-result__summary">{ai.review.summary}</p>
-            {ai.review.source !== "offline" && (
-              <ul className="findings">
-                {ai.review.recommendations.map((r, i) => (
-                  <FindingCard key={i} {...r} graph={graph} onApply={onApply} onFocus={onFocus} />
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-      </section>
+          )}
+          {ai && (
+            <div className="ai-result" aria-live="polite">
+              <p className="ai-result__source">
+                {ai.review.source === "offline"
+                  ? "The AI reviewer was unavailable; showing the offline audit"
+                  : `Reviewed by ${ai.review.source === "groq" ? "Groq" : "Gemini"} (${ai.review.model})`}
+                {stale && <span className="ai-result__stale"> (the design changed since this review)</span>}
+              </p>
+              {ai.review.source !== "offline" && <p className="ai-result__summary">{ai.review.summary}</p>}
+              {ai.review.source !== "offline" && (
+                <ul className="findings">
+                  {ai.review.recommendations.map((r, i) => (
+                    <FindingCard key={i} {...r} graph={graph} onApply={onApply} onFocus={onFocus} />
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </section>
+      )}
     </aside>
   );
 }
