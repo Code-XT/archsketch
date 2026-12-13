@@ -16,10 +16,22 @@ import {
 } from "@xyflow/react";
 import { SPECS } from "@/engine/catalog";
 import { applyPatch, type PatchOp } from "@/engine/patch";
-import { PRESETS, presetById } from "@/engine/presets";
+import { presetById } from "@/engine/presets";
 import { decodeGraph } from "@/engine/share";
 import { emptyState, simulate, stepState } from "@/engine/simulate";
 import type { NodeKind, SimGraph, SimState } from "@/engine/types";
+import {
+  cleanName,
+  createDesign,
+  CURRENT_KEY,
+  MAX_NAME,
+  readDesigns,
+  removeDesign,
+  untitledName,
+  upsertDesign,
+  writeDesigns,
+  type SavedDesign,
+} from "@/lib/designs";
 import { loadRoom, roomsEnabled } from "@/lib/rooms";
 import { fromSimGraph, newId, structuralKey, toSimGraph, type ArchData, type ArchNode, type FlowEdge } from "@/lib/graph";
 import { AnalyzeDrawer } from "./AnalyzeDrawer";
@@ -27,6 +39,7 @@ import { ArchNodeView, STATUS_COLOR } from "./ArchNodeView";
 import { FlowEdgeView } from "./FlowEdgeView";
 import { ChaosControls } from "./ChaosControls";
 import { CostBreakdown } from "./CostBreakdown";
+import { DesignsPanel, type CurrentDesign } from "./DesignsPanel";
 import { Inspector } from "./Inspector";
 import { DRAG_MIME, Palette } from "./Palette";
 import { ShareMenu } from "./ShareMenu";
@@ -39,6 +52,17 @@ const edgeTypes = { flow: FlowEdgeView };
 export const SIM_SECONDS_PER_TICK = 5;
 const TICK_MS = 250;
 const DEFAULT_PRESET = "monolith";
+
+/** What counts as an edit for "unsaved changes": topology, config and layout, but not transient chaos toggles. */
+function editKey(g: SimGraph): string {
+  return JSON.stringify([
+    g.nodes.map((n) => [n.id, n.kind, n.label, n.config, n.position?.x, n.position?.y]),
+    g.edges.map((e) => [e.source, e.target]),
+  ]);
+}
+
+/** Plain-JSON copy (drops undefined fields) so stored and live graphs compare equal. */
+const plain = (g: SimGraph): SimGraph => JSON.parse(JSON.stringify(g));
 
 function usePrefersReducedMotion(): boolean {
   const [reduced, setReduced] = useState(false);
@@ -64,7 +88,12 @@ function Workbench() {
   const initial = useMemo(() => fromSimGraph(presetById(DEFAULT_PRESET)!.graph()), []);
   const [nodes, setNodes, onNodesChange] = useNodesState<ArchNode>(initial.nodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState<FlowEdge>(initial.edges);
-  const [presetId, setPresetId] = useState<string | null>(DEFAULT_PRESET);
+  const [current, setCurrent] = useState<CurrentDesign>({ kind: "preset", presetId: DEFAULT_PRESET });
+  const [designs, setDesigns] = useState<SavedDesign[]>([]);
+  const [hydrated, setHydrated] = useState(false);
+  const [baseline, setBaseline] = useState(() => editKey(toSimGraph(initial.nodes, initial.edges)));
+  const [storageError, setStorageError] = useState(false);
+  const titleRef = useRef<HTMLInputElement>(null);
   const [simState, setSimState] = useState<SimState>(emptyState);
   const [simSeconds, setSimSeconds] = useState(0);
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -107,11 +136,10 @@ function Workbench() {
 
   // ---- Graph editing ---------------------------------------------------------------
   const loadGraph = useCallback(
-    (g: SimGraph, preset: string | null) => {
+    (g: SimGraph) => {
       const rf = fromSimGraph(g);
       setNodes(rf.nodes);
       setEdges(rf.edges);
-      setPresetId(preset);
       setSimState(emptyState());
       setSimSeconds(0);
       window.setTimeout(() => fitView({ padding: 0.2, duration: 400 }), 50);
@@ -119,22 +147,152 @@ function Workbench() {
     [setNodes, setEdges, fitView],
   );
 
-  // Open a shared design from #g=… (URL-encoded) or ?room=… (server-persisted).
+  // ---- Designs: presets, saved designs, shared links -----------------------------
+  const liveRef = useRef({ nodes, edges, designs, current });
+  liveRef.current = { nodes, edges, designs, current };
+
+  const persist = useCallback((list: SavedDesign[]) => {
+    setDesigns(list);
+    setStorageError(!writeDesigns(window.localStorage, list));
+  }, []);
+
+  /** Writes the open saved design if it changed. Returns the up-to-date list. */
+  const flushCurrent = useCallback((): SavedDesign[] => {
+    const { nodes: ns, edges: es, designs: list, current: cur } = liveRef.current;
+    if (cur.kind !== "saved") return list;
+    const d = list.find((x) => x.id === cur.id);
+    if (!d) return list;
+    const g = plain(toSimGraph(ns, es));
+    if (JSON.stringify(g) === JSON.stringify(d.graph)) return list;
+    const next = upsertDesign(list, { ...d, graph: g, updatedAt: Date.now() });
+    persist(next);
+    return next;
+  }, [persist]);
+
+  const openDesign = useCallback(
+    (g: SimGraph, cur: CurrentDesign) => {
+      loadGraph(g);
+      setCurrent(cur);
+      setBaseline(editKey(g));
+      setNotice(null);
+      try {
+        if (cur.kind === "saved") window.localStorage.setItem(CURRENT_KEY, cur.id);
+        else window.localStorage.removeItem(CURRENT_KEY);
+      } catch {
+        /* storage unavailable: nothing to remember */
+      }
+    },
+    [loadGraph],
+  );
+
+  // Mount: load saved designs, then open a shared link, or the design that was open last time.
   useEffect(() => {
+    const list = readDesigns(window.localStorage);
+    setDesigns(list);
+    setHydrated(true);
     const hash = new URLSearchParams(window.location.hash.slice(1)).get("g");
     const room = new URLSearchParams(window.location.search).get("room");
     if (hash) {
       decodeGraph(hash).then((g) =>
-        g ? loadGraph(g, null) : setNotice("This share link is damaged or from an incompatible version. Showing a preset instead."),
+        g
+          ? openDesign(g, { kind: "shared" })
+          : setNotice("This share link is damaged or from an incompatible version. Showing a preset instead."),
       );
     } else if (room) {
       if (!roomsEnabled) setNotice("Room links need the ArchSketch API, which this deployment does not have.");
       else
         loadRoom(room)
-          .then((g) => (g ? loadGraph(g, null) : setNotice("That room does not exist or could not be read.")))
+          .then((g) => (g ? openDesign(g, { kind: "shared" }) : setNotice("That room does not exist or could not be read.")))
           .catch(() => setNotice("The room server could not be reached."));
+    } else {
+      let lastId: string | null = null;
+      try {
+        lastId = window.localStorage.getItem(CURRENT_KEY);
+      } catch {
+        /* ignore */
+      }
+      const last = list.find((d) => d.id === lastId);
+      if (last) openDesign(last.graph, { kind: "saved", id: last.id });
     }
-  }, [loadGraph]);
+  }, [openDesign]);
+
+  // Autosave the open saved design shortly after each edit (including layout moves).
+  const liveSig = JSON.stringify(toSimGraph(nodes, edges));
+  useEffect(() => {
+    if (!hydrated || current.kind !== "saved") return;
+    const t = window.setTimeout(flushCurrent, 400);
+    return () => window.clearTimeout(t);
+  }, [liveSig, current, hydrated, flushCurrent]);
+
+  const dirty = current.kind !== "saved" && editKey(toSimGraph(nodes, edges)) !== baseline;
+
+  /** Before leaving a preset or shared design with edits, make sure the user means to drop them. */
+  const confirmLeave = useCallback(() => {
+    if (!dirty) return true;
+    return window.confirm("Discard your changes? Use \u201cSave as my design\u201d first to keep them.");
+  }, [dirty]);
+
+  const openPreset = (id: string) => {
+    if (current.kind === "preset" && current.presetId === id && !dirty) return;
+    if (!confirmLeave()) return;
+    flushCurrent();
+    openDesign(presetById(id)!.graph(), { kind: "preset", presetId: id });
+  };
+
+  const openSaved = (id: string) => {
+    if (current.kind === "saved" && current.id === id) return;
+    if (!confirmLeave()) return;
+    const list = flushCurrent();
+    const d = list.find((x) => x.id === id);
+    if (d) openDesign(d.graph, { kind: "saved", id: d.id });
+  };
+
+  const newDesign = () => {
+    if (!confirmLeave()) return;
+    const list = flushCurrent();
+    const d = createDesign(list, untitledName(list), { nodes: [], edges: [] });
+    persist(upsertDesign(list, d));
+    openDesign(d.graph, { kind: "saved", id: d.id });
+    window.setTimeout(() => titleRef.current?.select(), 60);
+  };
+
+  const saveAsMine = () => {
+    const list = liveRef.current.designs;
+    const base = current.kind === "preset" ? `${presetById(current.presetId)!.name} (mine)` : "Shared design";
+    const d = createDesign(list, base, plain(toSimGraph(nodes, edges)));
+    persist(upsertDesign(list, d));
+    setCurrent({ kind: "saved", id: d.id });
+    try {
+      window.localStorage.setItem(CURRENT_KEY, d.id);
+    } catch {
+      /* ignore */
+    }
+    window.setTimeout(() => titleRef.current?.select(), 60);
+  };
+
+  const duplicateDesign = (id: string) => {
+    if (!confirmLeave()) return;
+    const list = flushCurrent();
+    const src = list.find((x) => x.id === id);
+    if (!src) return;
+    const d = createDesign(list, `${src.name} copy`, src.graph);
+    persist(upsertDesign(list, d));
+    openDesign(d.graph, { kind: "saved", id: d.id });
+  };
+
+  const deleteDesign = (id: string) => {
+    const d = designs.find((x) => x.id === id);
+    if (!d || !window.confirm(`Delete \u201c${d.name}\u201d? This cannot be undone.`)) return;
+    persist(removeDesign(designs, id));
+    if (current.kind === "saved" && current.id === id)
+      openDesign(presetById(DEFAULT_PRESET)!.graph(), { kind: "preset", presetId: DEFAULT_PRESET });
+  };
+
+  const renameCurrent = (name: string) => {
+    if (current.kind !== "saved") return;
+    const d = designs.find((x) => x.id === current.id);
+    if (d) persist(upsertDesign(designs, { ...d, name: name.slice(0, MAX_NAME), updatedAt: Date.now() }));
+  };
 
   const live2 = useRef({ nodes, edges });
   live2.current = { nodes, edges };
@@ -223,7 +381,6 @@ function Workbench() {
       const touched = new Set(ops.flatMap((o) => (o.op === "add" ? [o.node.id] : o.op === "update" ? [o.id] : [])));
       setNodes(rf.nodes.map((n) => ({ ...n, selected: false, className: touched.has(n.id) ? "just-fixed" : undefined })));
       setEdges(rf.edges);
-      setPresetId(null);
     },
     [nodes, edges, setNodes, setEdges],
   );
@@ -237,7 +394,8 @@ function Workbench() {
   );
 
   const selected = nodes.find((n) => n.selected) ?? null;
-  const preset = presetId ? presetById(presetId) : undefined;
+  const preset = current.kind === "preset" ? presetById(current.presetId) : undefined;
+  const savedDesign = current.kind === "saved" ? designs.find((d) => d.id === current.id) : undefined;
   const ctx = useMemo(() => ({ result, reducedMotion }), [result, reducedMotion]);
 
   return (
@@ -248,24 +406,33 @@ function Workbench() {
             <span className="brand__mark" aria-hidden="true" />
             <span className="brand__name">ArchSketch</span>
           </div>
-          <div className="presets" role="tablist" aria-label="Reference architectures">
-            {PRESETS.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                role="tab"
-                aria-selected={presetId === p.id}
-                className="preset"
-                onClick={() => loadGraph(p.graph(), p.id)}
-              >
-                <span className="preset__name">{p.name}</span>
-                <span className="preset__tag">{p.tagline}</span>
-              </button>
-            ))}
-            <button type="button" className="preset preset--blank" onClick={() => loadGraph({ nodes: [], edges: [] }, null)}>
-              <span className="preset__name">Blank canvas</span>
-              <span className="preset__tag">Start from scratch</span>
-            </button>
+          <div className="doc">
+            {savedDesign ? (
+              <>
+                <input
+                  ref={titleRef}
+                  className="doc__title doc__title--input"
+                  value={savedDesign.name}
+                  maxLength={MAX_NAME}
+                  aria-label="Design name"
+                  onChange={(e) => renameCurrent(e.target.value)}
+                  onBlur={(e) => renameCurrent(cleanName(e.target.value))}
+                  onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+                />
+                <span className={`doc__status ${storageError ? "is-error" : ""}`} role="status">
+                  {storageError ? "Not saved: browser storage is full or disabled" : "Saved in this browser"}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="doc__title">{preset ? preset.name : "Shared design"}</span>
+                <span className="doc__chip">{preset ? "Preset" : "From a link"}</span>
+                {dirty && <span className="doc__status">Unsaved changes</span>}
+                <button type="button" className={`btn btn--sm ${dirty ? "btn--primary" : ""}`} onClick={saveAsMine}>
+                  Save as my design
+                </button>
+              </>
+            )}
           </div>
           <div className="topbar__actions">
             <ShareMenu getGraph={getGraph} />
@@ -289,7 +456,19 @@ function Workbench() {
           </div>
         </header>
 
-        <Palette onAdd={addNode} />
+        <aside className="panel palette" aria-label="Designs and components">
+          <DesignsPanel
+            current={current}
+            designs={designs}
+            hydrated={hydrated}
+            onOpenPreset={openPreset}
+            onOpenSaved={openSaved}
+            onNew={newDesign}
+            onDuplicate={duplicateDesign}
+            onDelete={deleteDesign}
+          />
+          <Palette onAdd={addNode} />
+        </aside>
 
         <main className="canvas" ref={wrapper} onDrop={onDrop} onDragOver={(e) => e.preventDefault()}>
           <ReactFlow<ArchNode, FlowEdge>
@@ -341,8 +520,14 @@ function Workbench() {
             </Inspector>
           ) : (
             <div className="overview">
-              <h2>{preset ? preset.name : "Your architecture"}</h2>
-              <p>{preset ? preset.description : "Select a component to configure it and see its live metrics."}</p>
+              <h2>{preset ? preset.name : savedDesign ? savedDesign.name : "Shared design"}</h2>
+              <p>
+                {preset
+                  ? preset.description
+                  : savedDesign
+                    ? "Your design. Changes save automatically in this browser."
+                    : "Opened from a share link. Save it as your own design to keep a copy."}
+              </p>
               <p className="overview__tip">
                 Select any component to tune it. Edges show live traffic: green under 50 ms, amber up to 250 ms, red when slow or
                 dropping requests.

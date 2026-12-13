@@ -9,11 +9,12 @@ const GROUPS = ["Edge & Routing", "Compute & Async", "Storage & Caching"] as con
 
 export function Palette({ onAdd }: { onAdd: (kind: NodeKind) => void }) {
   return (
-    <nav className="panel palette" aria-label="Component palette">
+    <section className="palette-section" aria-label="Component palette">
+      <h2 className="sidebar__title">Components</h2>
       <p className="palette__hint">Drag onto the canvas, or click to add.</p>
       {GROUPS.map((group) => (
         <section key={group} className="palette__group">
-          <h2 className="palette__heading">{group}</h2>
+          <h3 className="palette__heading">{group}</h3>
           <ul>
             {KIND_ORDER.filter((k) => SPECS[k].group === group).map((kind) => (
               <li key={kind}>
@@ -36,6 +37,6 @@ export function Palette({ onAdd }: { onAdd: (kind: NodeKind) => void }) {
           </ul>
         </section>
       ))}
-    </nav>
+    </section>
   );
 }
