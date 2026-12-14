@@ -16,6 +16,8 @@ export const PRICES = {
   postgres: { small: 120, medium: 350, large: 700, xlarge: 1400 } as Record<Tier, number>,
   pgStoragePerGb: 0.115,
   redis: { small: 50, medium: 160, large: 320, xlarge: 640 } as Record<Tier, number>,
+  /** One NoSQL node (a copy of one shard), DynamoDB-provisioned / Cassandra-node equivalent. */
+  nosqlNode: { small: 60, medium: 120, large: 240, xlarge: 480 } as Record<Tier, number>,
   kafkaBroker: 150,
   kafkaPerMillionMsgs: 0.01,
   lbBase: 22,
@@ -90,6 +92,16 @@ export function estimateCost(graph: SimGraph, result: SimResult): CostBreakdown 
           "storage",
           (monthlyRequests(gets) / 1e6) * PRICES.s3GetPerMillion + (monthlyRequests(puts) / 1e6) * PRICES.s3PutPerMillion,
         );
+        break;
+      }
+      case "nosql": {
+        const nodes = n.config.shards * n.config.replication;
+        push(n.id, `${n.label}: ${n.config.shards} shards × ${n.config.replication} copies, ${n.config.tier}`, "database", nodes * PRICES.nosqlNode[n.config.tier]);
+        break;
+      }
+      case "external": {
+        const calls = m?.external?.attemptsRps ?? inRps;
+        push(n.id, `${n.label}: API calls`, "network", (monthlyRequests(calls) / 1e6) * n.config.pricePerMillion);
         break;
       }
       case "client": {

@@ -13,7 +13,7 @@
  *
  * Same graph + same state → same result. No randomness, no clocks.
  */
-import { SPECS, serversFor, serviceMsFor } from "./catalog";
+import { hotShardShare, SPECS, serversFor, serviceMsFor } from "./catalog";
 import { estimateCost } from "./cost";
 import { expQuantile, mmcWait } from "./queueing";
 import {
@@ -48,6 +48,10 @@ interface Route {
   to: FlowClass;
   /** Async boundary: contributes load downstream but not upstream latency/failure. */
   detached: boolean;
+  /** Called concurrently with the node's other parallel routes: the slowest one sets the latency. */
+  parallel?: boolean;
+  /** Every request makes this call (fan-out), so its failures compound with the other calls'. */
+  fanout?: boolean;
 }
 
 interface Child {
@@ -172,8 +176,10 @@ function classify(children: Child[]) {
     queues: of((n) => n.kind === "queue" && !n.config.deadLetter),
     dlqs: of((n) => n.kind === "queue" && n.config.deadLetter),
     blobs: of((n) => n.kind === "object_storage"),
+    nosqls: of((n) => n.kind === "nosql"),
+    /** Downstream services and third-party APIs. */
     others: of(
-      (n) => !["cache", "db_primary", "db_replica", "queue", "object_storage", "client"].includes(n.kind),
+      (n) => !["cache", "db_primary", "db_replica", "queue", "object_storage", "client", "nosql"].includes(n.kind),
     ),
   };
 }
@@ -186,6 +192,21 @@ function dbReadTargets(primaries: Child[], replicas: Child[]) {
   if (replicas.length) return splitEqual(replicas);
   return [];
 }
+
+type Weighted = { child: Child; w: number }[];
+
+/** Merges independent targets (one per datastore) so each gets an equal share. */
+function spread(groups: Weighted[]): Weighted {
+  const used = groups.filter((g) => g.length);
+  return used.flatMap((g) => g.map(({ child, w }) => ({ child, w: w / used.length })));
+}
+
+/** Read misses: the relational tier (replicas → primary) and each NoSQL store, equally. */
+function storeReadTargets(g: ReturnType<typeof classify>): Weighted {
+  return spread([dbReadTargets(g.primaries, g.replicas), ...g.nosqls.map((c) => [{ child: c, w: 1 }])]);
+}
+
+const isStore = (n: SimNode) => n.kind === "db_primary" || n.kind === "db_replica" || n.kind === "nosql";
 
 function cacheHit(node: SimNode): number {
   return node.kind === "cache" ? effectiveHitRate(node.config.hitRate, node.config.ttlSec) : 0;
@@ -206,10 +227,12 @@ function routeNode(
     fraction: number,
     to: FlowClass = from,
     detached = false,
+    parallel = false,
+    fanout = false,
   ) => {
     if (fraction <= 0) return;
     for (const { child, w } of targets)
-      routes.push({ target: child.node.id, edgeId: child.edgeId, fraction: fraction * w, from, to, detached });
+      routes.push({ target: child.node.id, edgeId: child.edgeId, fraction: fraction * w, from, to, detached, parallel, fanout });
   };
   if (!children.length) {
     if (node.kind === "worker") lost.rps += sum(served) * node.config.failureRate;
@@ -244,16 +267,19 @@ function routeNode(
         add(splitEqual(upCaches), "read", 1);
         const hit = upCaches.reduce((a, c) => a + cacheHit(c.node), 0) / upCaches.length;
         // A cache wired to a database fetches its own misses (read-through).
-        const readThrough = upCaches.every((c) =>
-          childrenOf(c.node.id).some((k) => k.node.kind === "db_primary" || k.node.kind === "db_replica"),
-        );
+        const readThrough = upCaches.every((c) => childrenOf(c.node.id).some((k) => isStore(k.node)));
         missFraction = readThrough ? 0 : 1 - hit;
       }
-      add(dbReadTargets(g.primaries, g.replicas), "read", missFraction);
-      // Writes (and anything async arriving at an app): queue if present, else the primary.
+      add(storeReadTargets(g), "read", missFraction);
+      // Writes (and anything async arriving at an app): queue if present, else the datastores.
       for (const cls of ["write", "async"] as const) {
         if (g.queues.length) add(splitEqual(live(g.queues)), cls, 1, "write");
-        else if (g.primaries.length) add(splitEqual(live(g.primaries)), cls, 1, cls);
+        else {
+          // Each datastore (the relational primary tier, each NoSQL store) takes an equal share.
+          const stores = (g.primaries.length ? 1 : 0) + g.nosqls.length;
+          if (g.primaries.length) add(splitEqual(live(g.primaries)), cls, 1 / stores, cls);
+          for (const nq of g.nosqls) add([{ child: nq, w: 1 }], cls, 1 / stores, "write");
+        }
         if (upCaches.length) add(splitEqual(upCaches), cls, 1, "write"); // invalidation
       }
       for (const b of g.blobs) {
@@ -262,7 +288,13 @@ function routeNode(
         add([{ child: b, w: 1 }], "read", share, "read");
         add([{ child: b, w: 1 }], "write", share, "write");
       }
-      for (const cls of ["read", "write", "async"] as const) add(others, cls, 1);
+      if (node.config.calls === "split") for (const cls of ["read", "write", "async"] as const) add(others, cls, 1);
+      else {
+        // Every request calls every downstream service; a down one fails the request.
+        const all = g.others.map((child) => ({ child, w: 1 }));
+        const parallel = node.config.calls === "parallel";
+        for (const cls of ["read", "write", "async"] as const) add(all, cls, 1, cls, false, parallel, true);
+      }
       break;
     }
     case "worker": {
@@ -271,6 +303,7 @@ function routeNode(
       const upCaches = g.caches.filter((c) => !c.node.down);
       for (const cls of ["async", "write", "read"] as const) {
         if (g.primaries.length) add(splitEqual(live(g.primaries)), cls, 1 - f, "async");
+        for (const nq of g.nosqls) add([{ child: nq, w: 1 }], cls, 1 - f, "write");
         if (g.queues.length) add(splitEqual(live(g.queues)), cls, 1 - f, "write");
         if (g.dlqs.length) add(splitEqual(live(g.dlqs)), cls, f, "write");
         if (upCaches.length) add(splitEqual(upCaches), cls, 1 - f, "write");
@@ -285,7 +318,7 @@ function routeNode(
     case "cache": {
       // Read-through: a cache wired to a database fetches its own misses.
       const g = classify(children);
-      add(dbReadTargets(g.primaries, g.replicas), "read", 1 - cacheHit(node));
+      add(storeReadTargets(g), "read", 1 - cacheHit(node));
       break;
     }
     case "db_primary": {
@@ -362,10 +395,34 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
     const workMs = FLOW_CLASSES.reduce((acc, cls) => acc + admitted[cls] * svc[cls], 0); // ms of work per s
     const erlangs = workMs / 1000;
     const meanSvc = admittedTotal > 0 ? workMs / admittedTotal : svc.read || svc.write || svc.async || 1;
-    const demand = managed || servers <= 0 ? (servers <= 0 && admittedTotal > 0 ? Infinity : 0) : erlangs / servers;
+    let demand = managed || servers <= 0 ? (servers <= 0 && admittedTotal > 0 ? Infinity : 0) : erlangs / servers;
+
+    // Third-party API: failed calls are retried, retries count against the quota,
+    // and calls over the quota are rejected (which causes more retries).
+    let external: NodeMetrics["external"];
+    if (node.kind === "external" && !node.down && admittedTotal > 0) {
+      const c = node.config;
+      let attemptsPer = 1;
+      let p = c.errorRate;
+      for (let i = 0; i < 60; i++) {
+        const q = c.quotaRps > 0 ? Math.min(1, c.quotaRps / (admittedTotal * attemptsPer)) : 1;
+        p = 1 - (1 - c.errorRate) * q;
+        let a = 0;
+        for (let k = 0; k <= c.retries; k++) a += p ** k;
+        attemptsPer = (attemptsPer + a) / 2; // damped fixed point
+      }
+      const attemptsRps = admittedTotal * attemptsPer;
+      external = {
+        attemptsRps,
+        quotaUse: c.quotaRps > 0 ? attemptsRps / c.quotaRps : 0,
+        callFailRate: p ** (c.retries + 1),
+      };
+      demand = external.quotaUse;
+    }
 
     let keep = 1;
     if (node.down) keep = 0;
+    else if (external) keep = 1 - external.callFailRate;
     else if (!managed && demand > 1) keep = 1 / demand;
     const served: ClassVec = {
       read: admitted.read * keep,
@@ -396,8 +453,14 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
     }
     for (const cls of FLOW_CLASSES) {
       const s = svc[cls];
-      const p50 = spec.baseMs + expQuantile(s, 0.5) + wait.waitP50Ms + pen50;
-      const p99 = spec.baseMs + expQuantile(s, 0.99) + wait.waitP99Ms + pen99;
+      let p50 = spec.baseMs + expQuantile(s, 0.5) + wait.waitP50Ms + pen50;
+      let p99 = spec.baseMs + expQuantile(s, 0.99) + wait.waitP99Ms + pen99;
+      if (node.kind === "external") {
+        // Provider latency is roughly log-normal: p99 ≈ 3× the median. Retries repeat the wait.
+        const attempts = external && admittedTotal > 0 ? external.attemptsRps / admittedTotal : 1;
+        p50 = node.config.latencyMs * attempts;
+        p99 = node.config.latencyMs * 3 * attempts;
+      }
       own.p50[cls] = p50;
       own.var[cls] = (p99 - p50) ** 2;
     }
@@ -442,7 +505,8 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
     routesOf.set(id, routes);
     asyncLostRps += lost.rps;
 
-    const capacity = managed ? Infinity : servers > 0 ? servers / (meanSvc / 1000) : 0;
+    let capacity = managed ? Infinity : servers > 0 ? servers / (meanSvc / 1000) : 0;
+    if (node.kind === "external" && node.config.quotaRps > 0) capacity = node.config.quotaRps;
     let status: NodeStatus;
     if (node.down) status = "down";
     else if (lambda <= 0 && !(queueInfo && queueInfo.backlog > 0)) status = "idle";
@@ -454,6 +518,7 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
     const parking = node.kind === "queue" && node.config.deadLetter;
     if (queueInfo && !parking && status !== "down" && queueInfo.growthRps > 0.5)
       status = queueInfo.lagSec > 60 ? "overloaded" : "hot";
+    if (external && (status === "healthy" || status === "warm") && external.callFailRate > 0.01) status = "hot";
 
     metrics[id] = {
       id,
@@ -476,6 +541,8 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
       queue: queueInfo,
       effectiveHitRate: node.kind === "cache" ? cacheHit(node) : undefined,
       lostRps: node.kind === "worker" ? lost.rps : undefined,
+      external,
+      hotShardShare: node.kind === "nosql" ? hotShardShare(node.config) : undefined,
     };
   }
 
@@ -493,13 +560,29 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
     const F = zero();
     for (const cls of FLOW_CLASSES) {
       let downstreamFail = 0;
+      let fanoutOk = 1;
+      let slowest50 = 0;
+      let slowestVar = 0;
       for (const r of routes) {
         if (r.from !== cls) continue;
-        L[cls] += r.fraction * e50.get(r.target)![r.to];
-        V[cls] += r.fraction * eVar.get(r.target)![r.to];
-        downstreamFail += r.fraction * fail.get(r.target)![r.to];
+        const l = r.fraction * e50.get(r.target)![r.to];
+        const v = r.fraction * eVar.get(r.target)![r.to];
+        if (r.parallel) {
+          slowest50 = Math.max(slowest50, l);
+          slowestVar = Math.max(slowestVar, v);
+        } else {
+          L[cls] += l;
+          V[cls] += v;
+        }
+        const f = fail.get(r.target)![r.to];
+        // Fan-out calls fail independently: the request survives only if every call does.
+        if (r.fanout) fanoutOk *= 1 - Math.min(1, r.fraction * f);
+        else downstreamFail += r.fraction * f;
       }
-      F[cls] = d + (1 - d) * Math.min(1, downstreamFail);
+      L[cls] += slowest50;
+      V[cls] += slowestVar;
+      const downstream = 1 - (1 - Math.min(1, downstreamFail)) * fanoutOk;
+      F[cls] = d + (1 - d) * downstream;
     }
     e50.set(id, L);
     eVar.set(id, V);

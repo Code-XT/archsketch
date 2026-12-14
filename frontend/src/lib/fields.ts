@@ -9,7 +9,7 @@ export type Field =
       max: number;
       step: number;
       scale?: "log";
-      unit?: "pct" | "rps" | "s" | "kb" | "gb";
+      unit?: "pct" | "rps" | "s" | "kb" | "gb" | "ms" | "quota" | "usdPerM";
     }
   | { key: string; label: string; type: "toggle"; hint?: string }
   | { key: string; label: string; type: "select"; options: { value: string; label: string }[] };
@@ -48,7 +48,20 @@ export const FIELDS: Record<NodeKind, Field[]> = {
       ],
     },
   ],
-  app: [{ key: "instances", label: "Instances", type: "slider", min: 1, max: 60, step: 1 }, tier],
+  app: [
+    { key: "instances", label: "Instances", type: "slider", min: 1, max: 60, step: 1 },
+    tier,
+    {
+      key: "calls",
+      label: "Calls to other services",
+      type: "select",
+      options: [
+        { value: "split", label: "Split: each request calls one of them" },
+        { value: "parallel", label: "All, in parallel" },
+        { value: "sequential", label: "All, one after another" },
+      ],
+    },
+  ],
   queue: [
     { key: "brokers", label: "Brokers", type: "slider", min: 1, max: 12, step: 1 },
     { key: "deadLetter", label: "Dead-letter queue", type: "toggle", hint: "Parks failed messages; never used as a write path" },
@@ -74,5 +87,18 @@ export const FIELDS: Record<NodeKind, Field[]> = {
   object_storage: [
     { key: "share", label: "Requests touching a blob", type: "slider", min: 0, max: 1, step: 0.01, unit: "pct" },
     { key: "storedGb", label: "Stored data", type: "slider", min: 1, max: 1000000, step: 1, scale: "log", unit: "gb" },
+  ],
+  nosql: [
+    { key: "shards", label: "Shards", type: "slider", min: 1, max: 256, step: 1, scale: "log" },
+    { key: "replication", label: "Copies of each shard", type: "slider", min: 1, max: 5, step: 1 },
+    { ...tier, label: "Node size" },
+    { key: "hotKeySkew", label: "Hot-key skew", type: "slider", min: 0, max: 0.9, step: 0.01, unit: "pct" },
+  ],
+  external: [
+    { key: "latencyMs", label: "Typical response time", type: "slider", min: 5, max: 5000, step: 1, scale: "log", unit: "ms" },
+    { key: "errorRate", label: "Provider errors", type: "slider", min: 0, max: 0.5, step: 0.001, unit: "pct" },
+    { key: "quotaRps", label: "Quota", type: "slider", min: 0, max: 50000, step: 100, unit: "quota" },
+    { key: "retries", label: "Retries per failed call", type: "slider", min: 0, max: 5, step: 1 },
+    { key: "pricePerMillion", label: "Price", type: "slider", min: 0, max: 500, step: 1, unit: "usdPerM" },
   ],
 };

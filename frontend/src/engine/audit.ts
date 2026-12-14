@@ -9,7 +9,7 @@
  * whose failure would stampede the database.
  */
 import { capacityRps, simulate } from "./simulate";
-import { nextTier, SPECS, TIER_MULT } from "./catalog";
+import { hotShardShare, nextTier, SPECS, TIER_MULT } from "./catalog";
 import { freshId, type GraphFix, type PatchOp } from "./patch";
 import type { NodeKind, SimGraph, SimNode, SimResult, Tier } from "./types";
 
@@ -50,6 +50,8 @@ export function internallyRedundant(n: SimNode): boolean {
       return n.config.replicas >= 1;
     case "queue":
       return n.config.brokers >= 3;
+    case "nosql":
+      return n.config.replication >= 2;
     default:
       return SPECS[n.kind].managed;
   }
@@ -66,6 +68,8 @@ function redundancyFix(n: SimNode): GraphFix | undefined {
       return { label: "Add a Redis replica", ops: [{ op: "update", id: n.id, config: { replicas: 1 } }] };
     case "queue":
       return { label: "Use a 3-broker quorum", ops: [{ op: "update", id: n.id, config: { brokers: 3 } }] };
+    case "nosql":
+      return { label: "Keep 3 copies of every shard", ops: [{ op: "update", id: n.id, config: { replication: 3 } }] };
     default:
       return undefined;
   }
@@ -108,6 +112,16 @@ function scaleFix(g: SimGraph, n: SimNode, demand: number): GraphFix | undefined
       const t = nextTier(n.config.tier);
       if (t) return { label: `Resize ${n.label} to ${t}`, ops: [{ op: "update", id: n.id, config: { tier: t } }] };
       return { label: "Add Redis read replicas", ops: [{ op: "update", id: n.id, config: { replicas: Math.min(5, n.config.replicas + 2) } }] };
+    }
+    case "nosql": {
+      // More shards only help while keys are spread evenly; a hot key stays on one shard.
+      const target = hotShardShare(n.config) / need;
+      for (let shards = n.config.shards + 1; shards <= 256; shards++)
+        if (hotShardShare({ ...n.config, shards }) <= target)
+          return { label: `Grow ${n.label} to ${shards} shards`, ops: [{ op: "update", id: n.id, config: { shards } }] };
+      const t = nextTier(n.config.tier);
+      if (t && demand / 2 <= 1) return { label: `Resize ${n.label} nodes to ${t}`, ops: [{ op: "update", id: n.id, config: { tier: t } }] };
+      return undefined;
     }
     case "queue":
       return {
@@ -450,6 +464,72 @@ export function auditGraph(graph: SimGraph, result: SimResult = simulate(graph))
         ],
       },
     });
+  }
+
+  // ---- 12. Hot partition in a sharded store ----------------------------------------
+  for (const n of graph.nodes) {
+    if (n.kind !== "nosql" || n.down) continue;
+    const m = result.nodes[n.id];
+    const share = hotShardShare(n.config);
+    const even = 1 / n.config.shards;
+    if (!m || m.demand <= 0.6 || n.config.shards < 2 || share < even * 2) continue;
+    add({
+      id: `hotshard:${n.id}`,
+      rule: "hot-partition",
+      severity: m.demand > 1 ? "critical" : "warning",
+      title: `One shard of ${n.label} takes ${pct(share)} of its traffic`,
+      detail: `With ${n.config.shards} shards each should see about ${pct(even)}. A few very popular keys keep landing on the same shard, so adding shards barely helps. Spread hot keys with a random suffix (write sharding) or cache them in front.`,
+      nodeIds: [n.id],
+      fix: { label: "Spread hot keys across shards", ops: [{ op: "update", id: n.id, config: { hotKeySkew: 0.02 } }] },
+    });
+  }
+
+  // ---- 13. Third-party APIs: quota, retry storms, slow synchronous calls ----------
+  for (const n of graph.nodes) {
+    if (n.kind !== "external" || n.down) continue;
+    const m = result.nodes[n.id];
+    const ext = m?.external;
+    if (!m || !ext || m.inRps <= 0) continue;
+    const amplification = ext.attemptsRps / m.inRps;
+    const lessRetry: GraphFix | undefined =
+      n.config.retries > 1 ? { label: "Retry at most once", ops: [{ op: "update", id: n.id, config: { retries: 1 } }] } : undefined;
+    if (ext.quotaUse > 0.8) {
+      add({
+        id: `quota:${n.id}`,
+        rule: "api-quota",
+        severity: ext.quotaUse > 1 ? "critical" : "warning",
+        title:
+          ext.quotaUse > 1
+            ? `${n.label} rejects calls: ${rps(ext.attemptsRps)} calls/s against a ${rps(n.config.quotaRps)}/s quota`
+            : `${n.label} is at ${pct(ext.quotaUse)} of its quota`,
+        detail: `You can't scale someone else's API. ${
+          amplification > 1.1 ? `Retries already multiply your calls by ${amplification.toFixed(2)}×, and each rejection triggers more. ` : ""
+        }Ask the provider for a higher quota, cache responses, or move the call behind a queue so bursts are smoothed out.`,
+        nodeIds: [n.id],
+        fix: lessRetry,
+      });
+    } else if (n.config.retries >= 2 && amplification >= 1.15) {
+      add({
+        id: `retries:${n.id}`,
+        rule: "retry-storm",
+        severity: "warning",
+        title: `Retries to ${n.label} multiply calls by ${amplification.toFixed(2)}×`,
+        detail: "When the provider struggles, every retry adds load right when it can least take it. Retry once with backoff, and stop retrying when it keeps failing (circuit breaker).",
+        nodeIds: [n.id],
+        fix: lessRetry,
+      });
+    }
+    const syncCallers = parentsOf(graph, n.id).filter((p) => kindOf(p) === "app");
+    if (syncCallers.length && n.config.latencyMs >= 300) {
+      add({
+        id: `slowapi:${n.id}`,
+        rule: "slow-dependency",
+        severity: "info",
+        title: `Requests wait about ${Math.round(m.p50Ms)} ms for ${n.label}`,
+        detail: "A slow provider on the request path sets your latency. If the user does not need the answer right away, call it from a worker behind a queue.",
+        nodeIds: [n.id, ...syncCallers],
+      });
+    }
   }
 
   // ---- 11. Hygiene: cycles, offline components, orphans ---------------------------

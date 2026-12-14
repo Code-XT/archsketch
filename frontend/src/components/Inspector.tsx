@@ -29,6 +29,12 @@ function formatValue(field: Extract<Field, { type: "slider" }>, v: number): stri
       return v >= 1024 ? `${(v / 1024).toFixed(1)} MB` : `${v} KB`;
     case "gb":
       return v >= 1024 ? `${(v / 1024).toFixed(1)} TB` : `${v} GB`;
+    case "ms":
+      return fmtMs(v);
+    case "quota":
+      return v > 0 ? `${fmtRps(v)} calls/s` : "No quota";
+    case "usdPerM":
+      return v > 0 ? `$${v} per million calls` : "Not billed per call";
     default:
       return String(v);
   }
@@ -124,6 +130,19 @@ export function NodeStats({ m, kind }: { m: NodeMetrics; kind: NodeKind }) {
           <Stat label="Consumer lag" value={fmtDuration(m.queue.lagSec)} />
         </>
       )}
+      {m.external && (
+        <>
+          <Stat
+            label="Calls incl. retries"
+            value={`${fmtRps(m.external.attemptsRps)}/s`}
+            tone={m.external.attemptsRps > m.inRps * 1.15 ? "warn" : undefined}
+          />
+          {m.external.quotaUse > 0 && (
+            <Stat label="Quota used" value={fmtPct(m.external.quotaUse, 0)} tone={m.external.quotaUse > 1 ? "bad" : m.external.quotaUse > 0.8 ? "warn" : undefined} />
+          )}
+        </>
+      )}
+      {m.hotShardShare !== undefined && <Stat label="Hottest shard" value={`${fmtPct(m.hotShardShare, 0)} of traffic`} />}
       {m.lostRps !== undefined && m.lostRps > 0.01 && (
         <Stat label="Lost (no DLQ)" value={`${fmtRps(m.lostRps)} msg/s`} tone="bad" />
       )}

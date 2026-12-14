@@ -106,6 +106,49 @@ export const PRESETS: Preset[] = [
       ],
     }),
   },
+  {
+    id: "checkout",
+    name: "Checkout with Service Fan-out",
+    tagline: "Parallel calls, NoSQL, payment API",
+    description:
+      "Each checkout calls inventory, orders, fraud scoring and the payment provider at once, so it is as fast as the slowest call. Inventory lives in a sharded NoSQL store with a few hot products. Run a flash sale: the payment provider's quota and the hot inventory shard give out long before your own servers do.",
+    graph: () => ({
+      nodes: [
+        makeNode("client", "shoppers", { label: "Shoppers", config: { rps: 3000, readRatio: 0.5, payloadKb: 3 }, position: at(0, 1.95) }),
+        makeNode("gateway", "gw", { label: "API Gateway", config: { rateLimit: true, limitRps: 30000 }, position: at(1, 1.95) }),
+        makeNode("lb", "lb", { label: "Load Balancer", config: { algorithm: "least_conn" }, position: at(2, 1.95) }),
+        makeNode("app", "checkout", { label: "Checkout API", config: { instances: 6, tier: "large", calls: "parallel" }, position: at(3, 1.95) }),
+        makeNode("app", "inventory", { label: "Inventory Service", config: { instances: 6, tier: "medium" }, position: at(4.3, 0) }),
+        makeNode("app", "orders", { label: "Orders Service", config: { instances: 6, tier: "medium" }, position: at(4.3, 1.3) }),
+        makeNode("external", "fraud", {
+          label: "Fraud Scoring API",
+          config: { latencyMs: 60, errorRate: 0.002, quotaRps: 20000, retries: 1, pricePerMillion: 2 },
+          position: at(4.3, 2.6),
+        }),
+        makeNode("external", "payments", {
+          label: "Payment Provider",
+          config: { latencyMs: 180, errorRate: 0.01, quotaRps: 6000, retries: 2, pricePerMillion: 0 },
+          position: at(4.3, 3.9),
+        }),
+        makeNode("cache", "stock-cache", { label: "Stock Cache", config: { hitRate: 0.8, ttlSec: 30, tier: "medium", replicas: 1 }, position: at(5.6, -0.6) }),
+        makeNode("nosql", "inventory-db", { label: "Inventory Store", config: { shards: 4, replication: 3, tier: "small", hotKeySkew: 0.5 }, position: at(6.8, 0.3) }),
+        makeNode("nosql", "orders-db", { label: "Orders Store", config: { shards: 8, replication: 3, tier: "medium", hotKeySkew: 0.02 }, position: at(5.6, 1.3) }),
+      ],
+      edges: [
+        edge("shoppers", "gw"),
+        edge("gw", "lb"),
+        edge("lb", "checkout"),
+        edge("checkout", "inventory"),
+        edge("checkout", "orders"),
+        edge("checkout", "fraud"),
+        edge("checkout", "payments"),
+        edge("inventory", "stock-cache"),
+        edge("stock-cache", "inventory-db"),
+        edge("inventory", "inventory-db"),
+        edge("orders", "orders-db"),
+      ],
+    }),
+  },
 ];
 
 export function presetById(id: string): Preset | undefined {

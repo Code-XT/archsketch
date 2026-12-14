@@ -21,7 +21,7 @@ export interface KindSpec<K extends NodeKind = NodeKind> {
   kind: K;
   title: string;
   short: string;
-  group: "Edge & Routing" | "Compute & Async" | "Storage & Caching";
+  group: "Edge & Routing" | "Compute & Async" | "Storage & Caching" | "External";
   description: string;
   defaults: NodeConfigMap[K];
   /** Fixed network / protocol overhead added to every request (ms). */
@@ -47,6 +47,10 @@ export function serversFor(node: SimNode): number {
       return 2 * (1 + Math.max(0, node.config.replicas));
     case "queue":
       return 4 * Math.max(0, node.config.brokers);
+    case "nosql":
+      // Capacity is set by the hottest shard: every copy of it serves reads.
+      // Whole slots only: the M/M/c maths needs an integer server count.
+      return Math.max(1, Math.floor((8 * TIER_MULT[node.config.tier] * Math.max(1, node.config.replication)) / hotShardShare(node.config)));
     default:
       return Infinity;
   }
@@ -57,7 +61,15 @@ export function serviceMsFor(node: SimNode, cls: FlowClass): number {
   const spec = SPECS[node.kind];
   const base = spec.serviceMs[cls] ?? spec.serviceMs.read ?? 0;
   if (node.kind === "cache") return base / TIER_MULT[node.config.tier];
+  // A write is applied on every copy of its shard.
+  if (node.kind === "nosql" && cls !== "read") return base * Math.max(1, node.config.replication);
   return base;
+}
+
+/** Share of a NoSQL store's traffic that lands on its busiest shard. */
+export function hotShardShare(c: { shards: number; hotKeySkew: number }): number {
+  const even = 1 / Math.max(1, c.shards);
+  return Math.min(1, even + Math.max(0, c.hotKeySkew) * (1 - even));
 }
 
 export const SPECS: { [K in NodeKind]: KindSpec<K> } = {
@@ -110,8 +122,9 @@ export const SPECS: { [K in NodeKind]: KindSpec<K> } = {
     title: "App Server",
     short: "App",
     group: "Compute & Async",
-    description: "Stateless service tier. Reads go cache → replicas → primary; writes go to a queue if present, else the primary.",
-    defaults: { instances: 2, tier: "medium" },
+    description:
+      "Stateless service tier. Reads go cache → replicas → primary; writes go to a queue if present, else the primary. Calls to other services can split traffic, or call every service in sequence or in parallel.",
+    defaults: { instances: 2, tier: "medium", calls: "split" },
     baseMs: 1,
     serviceMs: { read: 4, write: 6 },
     managed: false,
@@ -182,6 +195,30 @@ export const SPECS: { [K in NodeKind]: KindSpec<K> } = {
     serviceMs: { read: 5, write: 10 },
     managed: true,
   },
+  nosql: {
+    kind: "nosql",
+    title: "NoSQL Store",
+    short: "NoSQL",
+    group: "Storage & Caching",
+    description:
+      "Sharded key-value store (DynamoDB, Cassandra). Scales out with shards, but a hot key overloads one shard however many you add.",
+    defaults: { shards: 4, tier: "medium", replication: 3, hotKeySkew: 0.05 },
+    baseMs: 1,
+    serviceMs: { read: 2, write: 2, async: 2, repl: 2 },
+    managed: false,
+  },
+  external: {
+    kind: "external",
+    title: "Third-party API",
+    short: "External",
+    group: "External",
+    description:
+      "A provider you call but don't run (payments, SMS, maps). Its latency, error rate and quota are outside your control; retries add load.",
+    defaults: { latencyMs: 120, errorRate: 0.005, quotaRps: 5000, retries: 1, pricePerMillion: 0 },
+    baseMs: 0,
+    serviceMs: {},
+    managed: true,
+  },
 };
 
 export const KIND_ORDER: NodeKind[] = [
@@ -196,6 +233,8 @@ export const KIND_ORDER: NodeKind[] = [
   "db_primary",
   "db_replica",
   "object_storage",
+  "nosql",
+  "external",
 ];
 
 export function isNodeKind(v: unknown): v is NodeKind {
@@ -222,7 +261,11 @@ export const CONFIG_RULES: { [K in NodeKind]: Record<keyof NodeConfigMap[K], Fie
     limitRps: { type: "number", min: 1, max: 1000000, integer: true },
   },
   lb: { algorithm: { type: "enum", values: ["round_robin", "least_conn"] } },
-  app: { instances: { type: "number", min: 1, max: 200, integer: true }, tier: TIER_RULE },
+  app: {
+    instances: { type: "number", min: 1, max: 200, integer: true },
+    tier: TIER_RULE,
+    calls: { type: "enum", values: ["split", "sequential", "parallel"] },
+  },
   queue: {
     brokers: { type: "number", min: 1, max: 30, integer: true },
     deadLetter: { type: "boolean" },
@@ -248,6 +291,19 @@ export const CONFIG_RULES: { [K in NodeKind]: Record<keyof NodeConfigMap[K], Fie
   object_storage: {
     share: { type: "number", min: 0, max: 1 },
     storedGb: { type: "number", min: 1, max: 10000000, integer: true },
+  },
+  nosql: {
+    shards: { type: "number", min: 1, max: 256, integer: true },
+    tier: TIER_RULE,
+    replication: { type: "number", min: 1, max: 5, integer: true },
+    hotKeySkew: { type: "number", min: 0, max: 0.9 },
+  },
+  external: {
+    latencyMs: { type: "number", min: 1, max: 10000 },
+    errorRate: { type: "number", min: 0, max: 0.5 },
+    quotaRps: { type: "number", min: 0, max: 1000000, integer: true },
+    retries: { type: "number", min: 0, max: 5, integer: true },
+    pricePerMillion: { type: "number", min: 0, max: 100000 },
   },
 };
 

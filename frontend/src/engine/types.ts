@@ -14,7 +14,9 @@ export type NodeKind =
   | "cache"
   | "db_primary"
   | "db_replica"
-  | "object_storage";
+  | "object_storage"
+  | "nosql"
+  | "external";
 
 export type Tier = "small" | "medium" | "large" | "xlarge";
 export const TIERS: readonly Tier[] = ["small", "medium", "large", "xlarge"];
@@ -38,9 +40,17 @@ export interface GatewayConfig {
 export interface LbConfig {
   algorithm: "round_robin" | "least_conn";
 }
+/** How a service calls several downstream services (other services or third-party APIs). */
+export type CallMode = "split" | "sequential" | "parallel";
 export interface AppConfig {
   instances: number;
   tier: Tier;
+  /**
+   * split: each request goes to one downstream service (load is divided).
+   * sequential / parallel: each request calls every downstream service, one after
+   * another (latencies add up) or all at once (the slowest call sets the latency).
+   */
+  calls: CallMode;
 }
 export interface QueueConfig {
   brokers: number;
@@ -77,6 +87,28 @@ export interface ObjectStorageConfig {
   storedGb: number;
 }
 
+export interface NoSqlConfig {
+  /** Partitions the key space is spread over. */
+  shards: number;
+  tier: Tier;
+  /** Copies of every shard. Reads use any copy; every write lands on all of them. */
+  replication: number;
+  /** Extra share of traffic that lands on the hottest shard (0 = perfectly even keys). */
+  hotKeySkew: number;
+}
+export interface ExternalConfig {
+  /** Typical (median) response time of the provider. */
+  latencyMs: number;
+  /** Fraction of calls the provider fails (5xx, timeouts). */
+  errorRate: number;
+  /** Provider quota in calls/s; 0 means no quota. Calls above it are rejected. */
+  quotaRps: number;
+  /** Times a caller retries a failed call. Retries add load and can trip the quota. */
+  retries: number;
+  /** USD per million calls (0 = flat fee or not billed per call). */
+  pricePerMillion: number;
+}
+
 export interface NodeConfigMap {
   client: ClientConfig;
   cdn: CdnConfig;
@@ -89,6 +121,8 @@ export interface NodeConfigMap {
   db_primary: DbPrimaryConfig;
   db_replica: DbReplicaConfig;
   object_storage: ObjectStorageConfig;
+  nosql: NoSqlConfig;
+  external: ExternalConfig;
 }
 
 export interface XY {
@@ -169,6 +203,10 @@ export interface NodeMetrics {
   effectiveHitRate?: number;
   /** Messages lost because a worker has no dead-letter queue (msg/s). */
   lostRps?: number;
+  /** Third-party API: calls including retries, and how much of the quota they use. */
+  external?: { attemptsRps: number; quotaUse: number; callFailRate: number };
+  /** NoSQL store: share of traffic on the hottest shard. */
+  hotShardShare?: number;
 }
 
 export interface EdgeMetrics {

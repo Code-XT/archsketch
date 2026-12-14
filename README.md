@@ -8,12 +8,13 @@ ArchSketch is a system design simulator, capacity planner and architecture criti
 
 ## What you can do
 
-- **Start from a real architecture in one click.** There are three presets:
+- **Start from a real architecture in one click.** There are four presets:
   - *Naive Monolith*: one app server and one Postgres. It runs hot at 5k RPS and starts dropping requests past ~5.5k.
   - *URL Shortener / Read-Heavy Feed*: 100k RPS through a CDN, a least-connections LB, an app cluster, Redis and two replicas.
   - *Event-Driven Payments & Webhooks*: API gateway, Kafka, idempotent workers, a ledger DB and a dead-letter queue.
+  - *Checkout with Service Fan-out*: a checkout API calls inventory, orders, fraud scoring and a payment provider in parallel. Inventory lives in a sharded NoSQL store with a few hot products. In a flash sale the provider's quota and the hot shard fail first.
 - **Keep as many designs as you like.** The sidebar lists the presets and, separately, *My designs*. *New design* starts a blank one. Any preset you change, or a design opened from a share link, can be kept with *Save as my design*. Your own designs save automatically in the browser (localStorage), reopen where you left off, and can be renamed, duplicated or deleted.
-- **Build your own** from 11 components: clients (100 to 200k RPS, read/write mix), CDN, API gateway with rate limiting, load balancer (round-robin or least-connections), app servers (count and size), Kafka, worker pools, Redis (hit rate, TTL, replicas), Postgres primary (with optional Multi-AZ standby), read replicas and object storage.
+- **Build your own** from 13 components: clients (100 to 200k RPS, read/write mix), CDN, API gateway with rate limiting, load balancer (round-robin or least-connections), app servers and microservices (count, size, and how they call other services), Kafka, worker pools, Redis (hit rate, TTL, replicas), Postgres primary (with optional Multi-AZ standby), read replicas, a sharded NoSQL store (shards, copies, hot-key skew), object storage, and third-party APIs (latency, error rate, quota, retries, price per call).
 - **Watch traffic.** Particles flow along every connection. Green means under 50 ms downstream, amber 50–250 ms or a component near capacity, red over 250 ms or requests being dropped. Particle density follows RPS and speed follows latency.
 - **Break things.** Select a component and choose *Simulate outage*, or spike any client 5× (*Flash sale 5×* spikes all of them). Load balancers route around dead backends. Reads fall back from replicas to the primary. A dead cache stampedes the database. A queue soaks up a spike while its backlog grows and then drains over simulated time.
 - **See the bill.** A monthly cost estimate is split into compute, managed DB, cache, messaging, network and storage, with line items.
@@ -31,11 +32,12 @@ The engine (`frontend/src/engine/`) is pure, dependency-free TypeScript: same gr
    - A gateway admits up to `limitRps` and rejects the rest with 429.
    - A load balancer splits evenly (round-robin) or by capacity (least-connections) across healthy targets.
    - App servers use **cache-aside** (a Redis lookup, then misses go to replicas, then to the primary) and send writes to a queue if one is connected, otherwise to the primary. Caches also get invalidations.
+   - A service connected to several other services (or third-party APIs) either **splits** traffic between them, or calls **all of them for every request**, in sequence or in parallel. A service connected to several datastores (Postgres, NoSQL stores) spreads its reads and writes across them.
    - Primaries replicate every write to their replicas.
    - Queues are consumed by their workers. Workers write to the primary and send `failureRate` of messages to a DLQ.
    - Cycles are detected and ignored.
 2. **Each component is an M/M/c station.** With `c` servers (threads, connections or partitions) and per-class service times, the offered load is `a = Σ λₖ·sₖ` Erlangs and utilisation is `ρ = a/c`. The Erlang C probability of waiting is computed with the stable Erlang-B recurrence. Because the conditional wait is exponential, P(W > t) = C·e^(−(cμ−λ)t), and that gives closed-form p50 and p99 waits. Above capacity the component serves `c/a` of what arrives, drops the rest, and adds a timeout penalty to its latency.
-3. **Backward pass.** End-to-end latency is `own + Σ fraction × downstream`, with p99 composed from the variance of each hop. Failure probability is `drop + (1 − drop) × downstream`. Queue and replication edges are async boundaries: producers only pay for the enqueue.
+3. **Backward pass.** End-to-end latency is `own + Σ fraction × downstream`, with p99 composed from the variance of each hop; parallel calls cost only the slowest one. Failure probability is `drop + (1 − drop) × downstream`, and fanned-out calls fail independently (a request survives only if every call does). Queue and replication edges are async boundaries: producers only pay for the enqueue.
 4. **Queue dynamics.** Consumers pull at their full capacity. A queue's backlog grows by `inflow − consumption` per simulated second, five simulated seconds per UI tick, and drains at full consumer capacity once the inflow drops.
 
 Capacity per component, from `frontend/src/engine/catalog.ts` (servers × 1/service time):
@@ -47,8 +49,13 @@ Capacity per component, from `frontend/src/engine/catalog.ts` (servers × 1/serv
 | Postgres (40–320 connections; 6 ms reads, 15 ms writes) | 6.7k reads or 2.7k writes | 13k / 5.3k | 27k / 11k | 53k / 21k |
 | Redis, per node (replicas add nodes) | 50k ops/s | 100k | 200k | 400k |
 | Kafka, per broker | 33k msg/s | | | |
+| NoSQL, per copy of a shard (2 ms reads; each write lands on every copy) | 4k reads | 8k | 16k | 32k |
 
-The CDN, gateway, load balancer and object storage are modelled as managed services that scale out without limit. They add latency, and the gateway can rate-limit.
+A NoSQL store's capacity is set by its **hottest shard**. With `n` shards and hot-key skew `k`, the busiest shard gets `1/n + k·(1 − 1/n)` of the traffic, so adding shards stops helping once a few keys dominate.
+
+A **third-party API** has no capacity of its own to tune. It answers in `latencyMs` (p99 ≈ 3×), fails `errorRate` of calls and rejects calls above its quota. Callers retry failed calls up to `retries` times. Retries hide occasional errors, but over the quota every rejection causes another call, and the simulator solves for that feedback loop.
+
+The CDN, gateway, load balancer, object storage and third-party APIs are modelled as managed services that scale out without limit. They add latency, and the gateway can rate-limit.
 
 Costs are rounded on-demand list prices at 730 h/month. Request-priced items (gateway, CDN, LB capacity units, S3 requests, egress) assume average traffic is 30% of the simulated peak.
 
@@ -58,9 +65,10 @@ This is a teaching model, not a benchmark. Its numbers are internally consistent
 
 `frontend/src/engine/audit.ts` runs these checks:
 
-- **Single points of failure, found by a chaos probe.** Every component is killed in turn and the graph is re-simulated. If success drops by more than 1% and the component has no internal redundancy (2+ instances, a standby, a replica or a 3-broker quorum), it is a SPOF. This catches graph cut-vertices *and* load-bearing components, such as a cache whose loss would stampede the DB.
+- **Single points of failure, found by a chaos probe.** Every component is killed in turn and the graph is re-simulated. If success drops by more than 1% and the component has no internal redundancy (2+ instances, a standby, a replica, a 3-broker quorum or 2+ copies of each shard), it is a SPOF. This catches graph cut-vertices *and* load-bearing components, such as a cache whose loss would stampede the DB.
 - **Capacity:** saturation (over 85%), overload, read-heavy databases with no cache, synchronous write bottlenecks, reads on a replica-less primary, queues falling behind or without consumers.
 - **Missing protection:** workers with no dead-letter queue, no rate limiter in front of a busy client, round-robin over uneven pools, read-heavy global traffic with no CDN.
+- **Dependencies and data:** a third-party API near or over its quota, retry storms, slow providers on the request path, and hot partitions in a sharded store.
 - **Hygiene:** cycles, offline components, orphans.
 
 Fixes are declarative patch ops (`update` / `add` / `connect` / `disconnect`). The validator that guards them also guards LLM output: only known kinds, existing ids and clamped config values get through.

@@ -38,6 +38,7 @@ export function configSummary(n: Pick<SimNode, "kind" | "config">): string {
     case "lb":
       return c.algorithm === "least_conn" ? "Least connections" : "Round-robin";
     case "app":
+      return `${c.instances} × ${c.tier}${c.calls === "parallel" ? ", calls all in parallel" : c.calls === "sequential" ? ", calls all in turn" : ""}`;
     case "worker":
       return `${c.instances} × ${c.tier}`;
     case "queue":
@@ -50,6 +51,10 @@ export function configSummary(n: Pick<SimNode, "kind" | "config">): string {
       return `${c.tier} read replica`;
     case "object_storage":
       return `${fmtRps(c.storedGb)} GB stored`;
+    case "nosql":
+      return `${c.shards} shards × ${c.replication} copies`;
+    case "external":
+      return `${fmtMs(c.latencyMs)}, ${c.quotaRps > 0 ? `quota ${fmtRps(c.quotaRps)}/s` : "no quota"}`;
   }
 }
 
@@ -104,7 +109,7 @@ function ArchNodeViewImpl({ id, data, selected }: NodeProps<ArchNode>) {
       )}
       {m && m.droppedRps > 0.5 && <div className="arch-node__alert">Dropping {fmtRps(m.droppedRps)} rps</div>}
       {isBottleneck && !m?.droppedRps && <div className="arch-node__tag">Bottleneck</div>}
-      {data.kind !== "object_storage" && data.kind !== "db_replica" && (
+      {data.kind !== "object_storage" && data.kind !== "db_replica" && data.kind !== "nosql" && data.kind !== "external" && (
         <Handle type="source" position={Position.Right} />
       )}
     </div>

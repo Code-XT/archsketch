@@ -5,7 +5,7 @@ import { KindIcon } from "./KindIcon";
 
 export const DRAG_MIME = "application/x-archsketch-kind";
 
-const GROUPS = ["Edge & Routing", "Compute & Async", "Storage & Caching"] as const;
+const GROUPS = ["Edge & Routing", "Compute & Async", "Storage & Caching", "External"] as const;
 
 export function Palette({ onAdd }: { onAdd: (kind: NodeKind) => void }) {
   return (

@@ -72,6 +72,20 @@ const PATHS: Record<NodeKind, React.ReactNode> = {
       <path d="M4 7v10l8 4 8-4V7M12 11v10" />
     </>
   ),
+  nosql: (
+    <>
+      <rect x="3.5" y="4" width="7" height="7" rx="1.5" />
+      <rect x="13.5" y="4" width="7" height="7" rx="1.5" />
+      <rect x="3.5" y="13" width="7" height="7" rx="1.5" />
+      <rect x="13.5" y="13" width="7" height="7" rx="1.5" />
+    </>
+  ),
+  external: (
+    <>
+      <path d="M14 4h6v6M20 4l-9 9" />
+      <path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" />
+    </>
+  ),
 };
 
 export function KindIcon({ kind, size = 18, className }: { kind: NodeKind; size?: number; className?: string }) {

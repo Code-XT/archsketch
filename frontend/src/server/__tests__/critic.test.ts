@@ -125,7 +125,7 @@ describe("sanitizeGraph", () => {
     const g = sanitizeGraph(
       JSON.parse('{"nodes":[{"id":"a","kind":"app","config":{"constructor":1,"__proto__":{"x":1},"toString":"y"}}],"edges":[]}'),
     )!;
-    expect(g.nodes[0].config).toEqual({ instances: 2, tier: "medium" });
+    expect(g.nodes[0].config).toEqual({ instances: 2, tier: "medium", calls: "split" });
     expect(({} as Record<string, unknown>).x).toBeUndefined();
   });
 
