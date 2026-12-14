@@ -24,6 +24,7 @@ var idRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 var Kinds = map[string]bool{
 	"client": true, "cdn": true, "gateway": true, "lb": true, "app": true, "queue": true,
 	"worker": true, "cache": true, "db_primary": true, "db_replica": true, "object_storage": true,
+	"nosql": true, "external": true,
 }
 
 type numRange struct{ min, max float64 }
@@ -39,6 +40,11 @@ var numericRules = map[string]map[string]numRange{
 	"cache":          {"hitRate": {0, 0.99}, "ttlSec": {1, 86400}, "replicas": {0, 5}},
 	"db_primary":     {"storageGb": {10, 65536}},
 	"object_storage": {"share": {0, 1}, "storedGb": {1, 10000000}},
+	"nosql":          {"shards": {1, 256}, "replication": {1, 5}, "hotKeySkew": {0, 0.9}},
+	"external": {
+		"latencyMs": {1, 10000}, "errorRate": {0, 0.5}, "quotaRps": {0, 1000000},
+		"retries": {0, 5}, "pricePerMillion": {0, 100000},
+	},
 }
 
 // Node is one component of the architecture.
@@ -256,13 +262,15 @@ var configKeys = map[string][]string{
 	"cdn":            {"hitRate"},
 	"gateway":        {"rateLimit", "limitRps"},
 	"lb":             {"algorithm"},
-	"app":            {"instances", "tier"},
+	"app":            {"instances", "tier", "calls"},
 	"queue":          {"brokers", "deadLetter", "retentionHours"},
 	"worker":         {"instances", "tier", "failureRate"},
 	"cache":          {"hitRate", "ttlSec", "tier", "replicas"},
 	"db_primary":     {"tier", "standby", "storageGb"},
 	"db_replica":     {"tier"},
 	"object_storage": {"share", "storedGb"},
+	"nosql":          {"shards", "tier", "replication", "hotKeySkew"},
+	"external":       {"latencyMs", "errorRate", "quotaRps", "retries", "pricePerMillion"},
 }
 
 // Normalize returns the document as it should be stored: unknown config keys

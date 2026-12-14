@@ -96,3 +96,27 @@ func TestNoClient(t *testing.T) {
 		t.Fatalf("expected no_client warning: %+v", r.Issues)
 	}
 }
+
+func TestServicesAndStores(t *testing.T) {
+	g := parse(t, `{"nodes":[
+	 {"id":"c","kind":"client","config":{"rps":3000}},
+	 {"id":"api","kind":"app","config":{"instances":4,"tier":"large","calls":"parallel"}},
+	 {"id":"pay","kind":"external","config":{"latencyMs":180,"errorRate":0.01,"quotaRps":6000,"retries":2,"secret":"x"}},
+	 {"id":"db","kind":"nosql","config":{"shards":8,"replication":3,"hotKeySkew":0.2}}],
+	 "edges":[{"source":"c","target":"api"},{"source":"api","target":"pay"},{"source":"api","target":"db"}]}`)
+	if r := Validate(g); !r.Valid || len(r.Issues) != 0 {
+		t.Fatalf("expected clean report, got %+v", r.Issues)
+	}
+	n := Normalize(g)
+	if _, ok := n.Nodes[2].Config["secret"]; ok {
+		t.Fatal("unknown external config key was stored")
+	}
+	if string(n.Nodes[1].Config["calls"]) != `"parallel"` || string(n.Nodes[3].Config["shards"]) != "8" {
+		t.Fatalf("known keys dropped: %+v", n.Nodes)
+	}
+	bad := parse(t, `{"nodes":[{"id":"c","kind":"client"},{"id":"x","kind":"external","config":{"retries":50}}],
+	 "edges":[{"source":"c","target":"x"}]}`)
+	if r := Validate(bad); codes(r)["config_out_of_range"] != 1 {
+		t.Fatalf("expected retries out of range, got %+v", r.Issues)
+	}
+}
