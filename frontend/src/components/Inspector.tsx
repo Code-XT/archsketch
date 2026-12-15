@@ -1,5 +1,5 @@
 "use client";
-import { useId, useState } from "react";
+import { useId } from "react";
 import { SPECS, sanitizeConfig } from "@/engine/catalog";
 import type { ExternalConfig, NodeKind, NodeMetrics } from "@/engine/types";
 import { FIELDS, type Field } from "@/lib/fields";
@@ -182,35 +182,54 @@ export function NodeStats({ m, kind }: { m: NodeMetrics; kind: NodeKind }) {
   );
 }
 
-function ProviderPicker({ onPick }: { onPick: (label: string, config: ExternalConfig) => void }) {
+/** Name and values a component had before a provider was picked, so "Custom" can put them back. */
+const beforeProvider = new Map<string, { label: string; config: ExternalConfig }>();
+
+function ProviderPicker({
+  nodeId,
+  label,
+  config,
+  onPick,
+}: {
+  nodeId: string;
+  label: string;
+  config: ExternalConfig;
+  onPick: (label: string, config: ExternalConfig) => void;
+}) {
   const id = useId();
-  const [picked, setPicked] = useState("");
-  const p = providerById(picked);
+  // The selection follows the component itself: a provider's name means that provider.
+  const current = PROVIDERS.find((p) => p.name === label);
+  const edited = current && (Object.keys(current.config) as (keyof ExternalConfig)[]).some((k) => current.config[k] !== config[k]);
+
+  const choose = (value: string) => {
+    const chosen = providerById(value);
+    if (chosen) {
+      if (!current) beforeProvider.set(nodeId, { label, config: { ...config } });
+      onPick(chosen.name, { ...chosen.config });
+      return;
+    }
+    const saved = beforeProvider.get(nodeId);
+    beforeProvider.delete(nodeId);
+    onPick(saved?.label ?? SPECS.external.title, { ...(saved?.config ?? SPECS.external.defaults) });
+  };
+
   return (
     <div className="field">
       <label className="field__label" htmlFor={id}>
-        Fill in from a known provider
+        Provider
       </label>
-      <select
-        id={id}
-        value={picked}
-        onChange={(e) => {
-          setPicked(e.target.value);
-          const chosen = providerById(e.target.value);
-          if (chosen) onPick(chosen.name, { ...chosen.config });
-        }}
-      >
-        <option value="">Choose a provider…</option>
+      <select id={id} value={current?.id ?? ""} onChange={(e) => choose(e.target.value)}>
+        <option value="">Custom: set your own values</option>
         {PROVIDERS.map((x) => (
           <option key={x.id} value={x.id}>
             {x.name}: {x.use}
           </option>
         ))}
       </select>
-      {p && (
+      {current && (
         <p className="field__hint">
-          {p.note} Latency and error rate are typical estimates.{" "}
-          <a href={p.source} target="_blank" rel="noreferrer">
+          {current.note} Latency and error rate are typical estimates{edited ? "; you have changed some values" : ""}.{" "}
+          <a href={current.source} target="_blank" rel="noreferrer">
             Provider docs
           </a>
         </p>
@@ -262,7 +281,14 @@ export function Inspector({ node, metrics, onChange, onDelete, children }: Inspe
 
       <section className="inspector__section" aria-label="Configuration">
         <h3>Configuration</h3>
-        {kind === "external" && <ProviderPicker onPick={(label, config) => onChange(node.id, { label, config })} />}
+        {kind === "external" && (
+          <ProviderPicker
+            nodeId={node.id}
+            label={node.data.label}
+            config={node.data.config as ExternalConfig}
+            onPick={(label, config) => onChange(node.id, { label, config })}
+          />
+        )}
         {FIELDS[kind]
           .filter((f) => !f.when || (node.data.config as unknown as Record<string, unknown>)[f.when])
           .map((f) => (
