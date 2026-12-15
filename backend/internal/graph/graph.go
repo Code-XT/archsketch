@@ -24,7 +24,7 @@ var idRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 var Kinds = map[string]bool{
 	"client": true, "cdn": true, "gateway": true, "lb": true, "app": true, "queue": true,
 	"worker": true, "cache": true, "db_primary": true, "db_replica": true, "object_storage": true,
-	"nosql": true, "external": true,
+	"nosql": true, "external": true, "geo": true, "realtime": true, "search": true,
 }
 
 type numRange struct{ min, max float64 }
@@ -34,13 +34,16 @@ var numericRules = map[string]map[string]numRange{
 	"client":         {"rps": {0, 200000}, "readRatio": {0, 1}, "payloadKb": {0.1, 10240}},
 	"cdn":            {"hitRate": {0, 0.99}},
 	"gateway":        {"limitRps": {1, 1000000}},
-	"app":            {"instances": {1, 200}},
+	"app":            {"instances": {1, 200}, "maxInstances": {1, 200}, "timeoutMs": {0, 60000}},
 	"queue":          {"brokers": {1, 30}, "retentionHours": {1, 720}},
-	"worker":         {"instances": {1, 200}, "failureRate": {0, 0.5}},
+	"worker":         {"instances": {1, 200}, "failureRate": {0, 0.5}, "maxInstances": {1, 200}},
 	"cache":          {"hitRate": {0, 0.99}, "ttlSec": {1, 86400}, "replicas": {0, 5}},
 	"db_primary":     {"storageGb": {10, 65536}},
 	"object_storage": {"share": {0, 1}, "storedGb": {1, 10000000}},
 	"nosql":          {"shards": {1, 256}, "replication": {1, 5}, "hotKeySkew": {0, 0.9}},
+	"geo":            {"crossRegionMs": {0, 500}},
+	"realtime":       {"instances": {1, 200}, "msgIntervalSec": {1, 3600}, "fanout": {1, 100000}},
+	"search":         {"nodes": {1, 100}, "shards": {1, 200}, "replicas": {0, 5}, "share": {0, 1}},
 	"external": {
 		"latencyMs": {1, 10000}, "errorRate": {0, 0.5}, "quotaRps": {0, 1000000},
 		"retries": {0, 5}, "pricePerMillion": {0, 100000},
@@ -262,15 +265,18 @@ var configKeys = map[string][]string{
 	"cdn":            {"hitRate"},
 	"gateway":        {"rateLimit", "limitRps"},
 	"lb":             {"algorithm"},
-	"app":            {"instances", "tier", "calls"},
+	"app":            {"instances", "tier", "calls", "autoscale", "maxInstances", "timeoutMs", "circuitBreaker"},
 	"queue":          {"brokers", "deadLetter", "retentionHours"},
-	"worker":         {"instances", "tier", "failureRate"},
+	"worker":         {"instances", "tier", "failureRate", "autoscale", "maxInstances"},
 	"cache":          {"hitRate", "ttlSec", "tier", "replicas"},
 	"db_primary":     {"tier", "standby", "storageGb"},
 	"db_replica":     {"tier"},
 	"object_storage": {"share", "storedGb"},
 	"nosql":          {"shards", "tier", "replication", "hotKeySkew"},
 	"external":       {"latencyMs", "errorRate", "quotaRps", "retries", "pricePerMillion"},
+	"geo":            {"mode", "crossRegionMs"},
+	"realtime":       {"instances", "tier", "msgIntervalSec", "fanout"},
+	"search":         {"nodes", "tier", "shards", "replicas", "share"},
 }
 
 // Normalize returns the document as it should be stored: unknown config keys

@@ -120,3 +120,20 @@ func TestServicesAndStores(t *testing.T) {
 		t.Fatalf("expected retries out of range, got %+v", r.Issues)
 	}
 }
+
+func TestRegionsRealtimeAndSearch(t *testing.T) {
+	g := parse(t, `{"nodes":[
+	 {"id":"c","kind":"client","config":{"rps":20000,"readRatio":0}},
+	 {"id":"geo","kind":"geo","config":{"mode":"failover","crossRegionMs":80}},
+	 {"id":"ws","kind":"realtime","config":{"instances":4,"tier":"large","msgIntervalSec":60,"fanout":30}},
+	 {"id":"svc","kind":"app","config":{"instances":2,"autoscale":true,"maxInstances":30,"timeoutMs":1000,"circuitBreaker":true}},
+	 {"id":"es","kind":"search","config":{"nodes":3,"shards":3,"replicas":1,"share":0.3}}],
+	 "edges":[{"source":"c","target":"geo"},{"source":"geo","target":"ws"},{"source":"ws","target":"svc"},{"source":"svc","target":"es"}]}`)
+	if r := Validate(g); !r.Valid || len(r.Issues) != 0 {
+		t.Fatalf("expected clean report, got %+v", r.Issues)
+	}
+	n := Normalize(g)
+	if string(n.Nodes[3].Config["circuitBreaker"]) != "true" || string(n.Nodes[2].Config["msgIntervalSec"]) != "60" {
+		t.Fatalf("known keys dropped: %+v", n.Nodes)
+	}
+}
