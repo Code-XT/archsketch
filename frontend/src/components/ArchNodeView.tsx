@@ -38,9 +38,9 @@ export function configSummary(n: Pick<SimNode, "kind" | "config">): string {
     case "lb":
       return c.algorithm === "least_conn" ? "Least connections" : "Round-robin";
     case "app":
-      return `${c.instances} × ${c.tier}${c.calls === "parallel" ? ", calls all in parallel" : c.calls === "sequential" ? ", calls all in turn" : ""}`;
+      return `${pool(c)}${c.calls === "parallel" ? ", calls all in parallel" : c.calls === "sequential" ? ", calls all in turn" : ""}`;
     case "worker":
-      return `${c.instances} × ${c.tier}`;
+      return pool(c);
     case "queue":
       return c.deadLetter ? `Dead-letter, ${c.brokers} brokers` : `${c.brokers} brokers`;
     case "cache":
@@ -55,7 +55,17 @@ export function configSummary(n: Pick<SimNode, "kind" | "config">): string {
       return `${c.shards} shards × ${c.replication} copies`;
     case "external":
       return `${fmtMs(c.latencyMs)}, ${c.quotaRps > 0 ? `quota ${fmtRps(c.quotaRps)}/s` : "no quota"}`;
+    case "geo":
+      return c.mode === "failover" ? "Failover between regions" : "Active-active regions";
+    case "realtime":
+      return `${c.instances} × ${c.tier}, ${fmtRps(c.fanout)} recipients/msg`;
+    case "search":
+      return `${c.nodes} nodes, ${c.shards} shards × ${1 + Number(c.replicas)}`;
   }
+}
+
+function pool(c: Record<string, never>): string {
+  return c.autoscale ? `${c.instances}–${c.maxInstances} × ${c.tier}, autoscaled` : `${c.instances} × ${c.tier}`;
 }
 
 function ArchNodeViewImpl({ id, data, selected }: NodeProps<ArchNode>) {
@@ -109,7 +119,7 @@ function ArchNodeViewImpl({ id, data, selected }: NodeProps<ArchNode>) {
       )}
       {m && m.droppedRps > 0.5 && <div className="arch-node__alert">Dropping {fmtRps(m.droppedRps)} rps</div>}
       {isBottleneck && !m?.droppedRps && <div className="arch-node__tag">Bottleneck</div>}
-      {data.kind !== "object_storage" && data.kind !== "db_replica" && data.kind !== "nosql" && data.kind !== "external" && (
+      {data.kind !== "object_storage" && data.kind !== "db_replica" && data.kind !== "nosql" && data.kind !== "external" && data.kind !== "search" && (
         <Handle type="source" position={Position.Right} />
       )}
     </div>

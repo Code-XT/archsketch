@@ -80,6 +80,26 @@ const PATHS: Record<NodeKind, React.ReactNode> = {
       <rect x="13.5" y="13" width="7" height="7" rx="1.5" />
     </>
   ),
+  geo: (
+    <>
+      <circle cx="12" cy="5" r="2.5" />
+      <path d="M12 7.5v3.5M12 11l-6.5 5M12 11l6.5 5" />
+      <rect x="2.5" y="16" width="6" height="4.5" rx="1" />
+      <rect x="15.5" y="16" width="6" height="4.5" rx="1" />
+    </>
+  ),
+  realtime: (
+    <>
+      <path d="M4 9l4-4 4 4M8 5v9" />
+      <path d="M20 15l-4 4-4-4M16 19v-9" />
+    </>
+  ),
+  search: (
+    <>
+      <circle cx="10.5" cy="10.5" r="6" />
+      <path d="M15 15l5.5 5.5M8 10.5h5" />
+    </>
+  ),
   external: (
     <>
       <path d="M14 4h6v6M20 4l-9 9" />

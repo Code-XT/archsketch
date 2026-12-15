@@ -19,7 +19,7 @@ export function makeNode<K extends NodeKind>(
 export const edge = (source: string, target: string): SimEdge => ({ id: `e-${source}-${target}`, source, target });
 
 const X = 230; // column spacing
-const at = (col: number, row: number): XY => ({ x: col * X, y: row * 120 });
+const at = (col: number, row: number): XY => ({ x: Math.round(col * X), y: Math.round(row * 120) });
 
 export interface Preset {
   id: string;
@@ -146,6 +146,69 @@ export const PRESETS: Preset[] = [
         edge("stock-cache", "inventory-db"),
         edge("inventory", "inventory-db"),
         edge("orders", "orders-db"),
+      ],
+    }),
+  },
+  {
+    id: "chat",
+    name: "Global Chat",
+    tagline: "Two regions, WebSockets, search, autoscaling",
+    description:
+      "Messages arrive over WebSockets in two regions, are shared between gateway instances over Redis pub/sub, and are stored and indexed by autoscaled workers. A second endpoint serves history and search. Take a region offline to see whether the other can hold everyone, or run a flash sale and watch the pools scale out.",
+    graph: () => ({
+      nodes: [
+        makeNode("client", "chatters", { label: "Chat messages", config: { rps: 20000, readRatio: 0, payloadKb: 1 }, position: at(0, 1) }),
+        makeNode("client", "readers", { label: "History & search", config: { rps: 6000, readRatio: 0.95, payloadKb: 8 }, position: at(0, 4.6) }),
+        makeNode("geo", "geo", { label: "Global Traffic Manager", config: { mode: "active_active", crossRegionMs: 80 }, position: at(1, 1) }),
+        makeNode("realtime", "ws-eu", { label: "WebSockets EU", config: { instances: 13, tier: "large", msgIntervalSec: 60, fanout: 30 }, position: at(2, 0.2) }),
+        makeNode("realtime", "ws-us", { label: "WebSockets US", config: { instances: 13, tier: "large", msgIntervalSec: 60, fanout: 30 }, position: at(2, 1.8) }),
+        makeNode("cache", "pubsub", { label: "Redis pub/sub", config: { hitRate: 0, ttlSec: 60, tier: "medium", replicas: 1 }, position: at(3.2, -0.6) }),
+        makeNode("app", "chat", {
+          label: "Chat Service",
+          config: { instances: 4, tier: "large", autoscale: true, maxInstances: 30, timeoutMs: 1000, circuitBreaker: true },
+          position: at(3.2, 1),
+        }),
+        makeNode("external", "push", {
+          label: "Mobile Push API",
+          config: { latencyMs: 150, errorRate: 0.005, quotaRps: 50000, retries: 1, pricePerMillion: 0 },
+          position: at(4.4, 2.2),
+        }),
+        makeNode("queue", "kafka", { label: "Kafka: messages", config: { brokers: 3, deadLetter: false, retentionHours: 72 }, position: at(4.4, 0.6) }),
+        makeNode("worker", "indexers", {
+          label: "Store & index workers",
+          config: { instances: 20, tier: "large", failureRate: 0.001, autoscale: true, maxInstances: 80 },
+          position: at(5.6, 0.6),
+        }),
+        makeNode("queue", "dlq", { label: "Dead-Letter Queue", config: { brokers: 3, deadLetter: true, retentionHours: 336 }, position: at(6.8, -0.4) }),
+        makeNode("nosql", "messages", { label: "Messages Store", config: { shards: 16, replication: 3, tier: "medium", hotKeySkew: 0.05 }, position: at(6.8, 1.9) }),
+        makeNode("search", "search", { label: "Message Search", config: { nodes: 6, tier: "large", shards: 6, replicas: 1, share: 0.3 }, position: at(6.8, 3.6) }),
+        makeNode("gateway", "gw", { label: "API Gateway", config: { rateLimit: true, limitRps: 20000 }, position: at(1, 4.6) }),
+        makeNode("app", "history", {
+          label: "History API",
+          config: { instances: 3, tier: "large", autoscale: true, maxInstances: 20 },
+          position: at(2.6, 4.6),
+        }),
+        makeNode("cache", "msg-cache", { label: "Message Cache", config: { hitRate: 0.8, ttlSec: 300, tier: "medium", replicas: 1 }, position: at(4.4, 3.6) }),
+      ],
+      edges: [
+        edge("chatters", "geo"),
+        edge("geo", "ws-eu"),
+        edge("geo", "ws-us"),
+        edge("ws-eu", "pubsub"),
+        edge("ws-us", "pubsub"),
+        edge("ws-eu", "chat"),
+        edge("ws-us", "chat"),
+        edge("chat", "kafka"),
+        edge("chat", "push"),
+        edge("kafka", "indexers"),
+        edge("indexers", "messages"),
+        edge("indexers", "search"),
+        edge("indexers", "dlq"),
+        edge("readers", "gw"),
+        edge("gw", "history"),
+        edge("history", "msg-cache"),
+        edge("msg-cache", "messages"),
+        edge("history", "search"),
       ],
     }),
   },

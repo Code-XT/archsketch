@@ -39,6 +39,10 @@ export function serversFor(node: SimNode): number {
       return 8 * TIER_MULT[node.config.tier] * Math.max(0, node.config.instances);
     case "worker":
       return 4 * TIER_MULT[node.config.tier] * Math.max(0, node.config.instances);
+    case "realtime":
+      return 4 * TIER_MULT[node.config.tier] * Math.max(0, node.config.instances);
+    case "search":
+      return 8 * TIER_MULT[node.config.tier] * Math.max(0, node.config.nodes);
     case "db_primary":
     case "db_replica":
       return 40 * TIER_MULT[node.config.tier];
@@ -63,8 +67,23 @@ export function serviceMsFor(node: SimNode, cls: FlowClass): number {
   if (node.kind === "cache") return base / TIER_MULT[node.config.tier];
   // A write is applied on every copy of its shard.
   if (node.kind === "nosql" && cls !== "read") return base * Math.max(1, node.config.replication);
+  // Every inbound message is pushed to `fanout` open sockets.
+  if (node.kind === "realtime") return base + 0.02 * Math.max(1, node.config.fanout);
+  if (node.kind === "search") {
+    // A query is scattered to every shard and gathered; a document is indexed on every copy.
+    if (cls === "read") return 1 + 0.6 * Math.max(1, node.config.shards);
+    return 2 * (1 + Math.max(0, node.config.replicas));
+  }
   return base;
 }
+
+/** Open WebSockets one gateway instance can hold (memory-bound). */
+export function connectionsPerInstance(tier: Tier): number {
+  return 25000 * TIER_MULT[tier];
+}
+
+/** Target utilisation autoscalers aim for. */
+export const AUTOSCALE_TARGET = 0.6;
 
 /** Share of a NoSQL store's traffic that lands on its busiest shard. */
 export function hotShardShare(c: { shards: number; hotKeySkew: number }): number {
@@ -124,7 +143,15 @@ export const SPECS: { [K in NodeKind]: KindSpec<K> } = {
     group: "Compute & Async",
     description:
       "Stateless service tier. Reads go cache → replicas → primary; writes go to a queue if present, else the primary. Calls to other services can split traffic, or call every service in sequence or in parallel.",
-    defaults: { instances: 2, tier: "medium", calls: "split" },
+    defaults: {
+      instances: 2,
+      tier: "medium",
+      calls: "split",
+      autoscale: false,
+      maxInstances: 20,
+      timeoutMs: 0,
+      circuitBreaker: false,
+    },
     baseMs: 1,
     serviceMs: { read: 4, write: 6 },
     managed: false,
@@ -146,7 +173,7 @@ export const SPECS: { [K in NodeKind]: KindSpec<K> } = {
     short: "Workers",
     group: "Compute & Async",
     description: "Queue consumers. Pull messages at their own capacity; failures go to a dead-letter queue.",
-    defaults: { instances: 2, tier: "medium", failureRate: 0.01 },
+    defaults: { instances: 2, tier: "medium", failureRate: 0.01, autoscale: false, maxInstances: 20 },
     baseMs: 1,
     serviceMs: { async: 25, write: 25, read: 25 },
     managed: false,
@@ -207,6 +234,42 @@ export const SPECS: { [K in NodeKind]: KindSpec<K> } = {
     serviceMs: { read: 2, write: 2, async: 2, repl: 2 },
     managed: false,
   },
+  geo: {
+    kind: "geo",
+    title: "Global Traffic Manager",
+    short: "Geo DNS",
+    group: "Edge & Routing",
+    description:
+      "Routes users to a region (DNS / anycast). Active-active spreads users over every healthy region; failover sends everyone to the first region and moves them when it goes down.",
+    defaults: { mode: "active_active", crossRegionMs: 80 },
+    baseMs: 0,
+    serviceMs: {},
+    managed: true,
+  },
+  realtime: {
+    kind: "realtime",
+    title: "WebSocket Gateway",
+    short: "WebSockets",
+    group: "Compute & Async",
+    description:
+      "Holds open connections and pushes each inbound message to its recipients. Limited by connections per instance (memory) and by push work. Client traffic is messages sent per second; connected users = messages/s × seconds between a user's messages.",
+    defaults: { instances: 2, tier: "medium", msgIntervalSec: 30, fanout: 20 },
+    baseMs: 1,
+    serviceMs: { read: 0.3, write: 0.3, async: 0.3 },
+    managed: false,
+  },
+  search: {
+    kind: "search",
+    title: "Search Cluster",
+    short: "Search",
+    group: "Storage & Caching",
+    description:
+      "Elasticsearch / OpenSearch. Each query touches every shard, so more shards cost more per query; each write is indexed on every copy.",
+    defaults: { nodes: 3, tier: "medium", shards: 3, replicas: 1, share: 0.2 },
+    baseMs: 2,
+    serviceMs: { read: 3, write: 4, async: 4 },
+    managed: false,
+  },
   external: {
     kind: "external",
     title: "Third-party API",
@@ -235,6 +298,9 @@ export const KIND_ORDER: NodeKind[] = [
   "object_storage",
   "nosql",
   "external",
+  "geo",
+  "realtime",
+  "search",
 ];
 
 export function isNodeKind(v: unknown): v is NodeKind {
@@ -265,6 +331,10 @@ export const CONFIG_RULES: { [K in NodeKind]: Record<keyof NodeConfigMap[K], Fie
     instances: { type: "number", min: 1, max: 200, integer: true },
     tier: TIER_RULE,
     calls: { type: "enum", values: ["split", "sequential", "parallel"] },
+    autoscale: { type: "boolean" },
+    maxInstances: { type: "number", min: 1, max: 200, integer: true },
+    timeoutMs: { type: "number", min: 0, max: 60000, integer: true },
+    circuitBreaker: { type: "boolean" },
   },
   queue: {
     brokers: { type: "number", min: 1, max: 30, integer: true },
@@ -275,6 +345,8 @@ export const CONFIG_RULES: { [K in NodeKind]: Record<keyof NodeConfigMap[K], Fie
     instances: { type: "number", min: 1, max: 200, integer: true },
     tier: TIER_RULE,
     failureRate: { type: "number", min: 0, max: 0.5 },
+    autoscale: { type: "boolean" },
+    maxInstances: { type: "number", min: 1, max: 200, integer: true },
   },
   cache: {
     hitRate: { type: "number", min: 0, max: 0.99 },
@@ -304,6 +376,23 @@ export const CONFIG_RULES: { [K in NodeKind]: Record<keyof NodeConfigMap[K], Fie
     quotaRps: { type: "number", min: 0, max: 1000000, integer: true },
     retries: { type: "number", min: 0, max: 5, integer: true },
     pricePerMillion: { type: "number", min: 0, max: 100000 },
+  },
+  geo: {
+    mode: { type: "enum", values: ["active_active", "failover"] },
+    crossRegionMs: { type: "number", min: 0, max: 500, integer: true },
+  },
+  realtime: {
+    instances: { type: "number", min: 1, max: 200, integer: true },
+    tier: TIER_RULE,
+    msgIntervalSec: { type: "number", min: 1, max: 3600, integer: true },
+    fanout: { type: "number", min: 1, max: 100000, integer: true },
+  },
+  search: {
+    nodes: { type: "number", min: 1, max: 100, integer: true },
+    tier: TIER_RULE,
+    shards: { type: "number", min: 1, max: 200, integer: true },
+    replicas: { type: "number", min: 0, max: 5, integer: true },
+    share: { type: "number", min: 0, max: 1 },
   },
 };
 

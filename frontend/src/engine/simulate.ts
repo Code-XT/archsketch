@@ -13,8 +13,8 @@
  *
  * Same graph + same state → same result. No randomness, no clocks.
  */
-import { hotShardShare, SPECS, serversFor, serviceMsFor } from "./catalog";
-import { estimateCost } from "./cost";
+import { AUTOSCALE_TARGET, connectionsPerInstance, hotShardShare, SPECS, serversFor, serviceMsFor } from "./catalog";
+import { AVG_TO_PEAK, estimateCost } from "./cost";
 import { expQuantile, mmcWait } from "./queueing";
 import {
   FLOW_CLASSES,
@@ -52,7 +52,16 @@ interface Route {
   parallel?: boolean;
   /** Every request makes this call (fan-out), so its failures compound with the other calls'. */
   fanout?: boolean;
+  /** Circuit breaker open: only probe calls go through, the rest fail fast. */
+  tripped?: boolean;
+  /** Extra network latency on this route (users served from a far-away region). */
+  extraMs?: number;
 }
+
+/** Share of calls an open circuit breaker still lets through to test recovery. */
+export const BREAKER_PROBE = 0.05;
+/** A breaker opens when the dependency fails more than this share of calls. */
+export const BREAKER_THRESHOLD = 0.5;
 
 interface Child {
   node: SimNode;
@@ -177,9 +186,10 @@ function classify(children: Child[]) {
     dlqs: of((n) => n.kind === "queue" && n.config.deadLetter),
     blobs: of((n) => n.kind === "object_storage"),
     nosqls: of((n) => n.kind === "nosql"),
+    searches: of((n) => n.kind === "search"),
     /** Downstream services and third-party APIs. */
     others: of(
-      (n) => !["cache", "db_primary", "db_replica", "queue", "object_storage", "client", "nosql"].includes(n.kind),
+      (n) => !["cache", "db_primary", "db_replica", "queue", "object_storage", "client", "nosql", "search"].includes(n.kind),
     ),
   };
 }
@@ -244,6 +254,42 @@ function routeNode(
     case "gateway":
       for (const cls of FLOW_CLASSES) add(splitEqual(live(children)), cls, 1);
       break;
+    case "realtime": {
+      // A pub/sub backplane (Redis or a queue) sees every message; other services split them.
+      const backplane = children.filter((c) => c.node.kind === "cache" || c.node.kind === "queue");
+      const rest = children.filter((c) => !backplane.includes(c));
+      for (const cls of FLOW_CLASSES) {
+        for (const b of backplane) add([{ child: b, w: 1 }], cls, 1, "write");
+        if (rest.length) add(splitEqual(live(rest)), cls, 1);
+      }
+      break;
+    }
+    case "geo": {
+      const up = children.filter((c) => !c.node.down);
+      const targets = up.length ? up : children;
+      if (node.config.mode === "failover") {
+        // Everyone goes to the first healthy region; if that is not the home region, they pay the distance.
+        const first = targets[0];
+        const away = first !== children[0];
+        for (const cls of FLOW_CLASSES)
+          routes.push({ target: first.node.id, edgeId: first.edgeId, fraction: 1, from: cls, to: cls, detached: false, extraMs: away ? node.config.crossRegionMs : 0 });
+      } else {
+        // Users of a dead region are spread over the others and pay the distance.
+        const awayShare = up.length ? (children.length - up.length) / children.length : 0;
+        for (const cls of FLOW_CLASSES)
+          for (const t of targets)
+            routes.push({
+              target: t.node.id,
+              edgeId: t.edgeId,
+              fraction: 1 / targets.length,
+              from: cls,
+              to: cls,
+              detached: false,
+              extraMs: awayShare * node.config.crossRegionMs,
+            });
+      }
+      break;
+    }
     case "lb": {
       const targets = live(children);
       for (const cls of FLOW_CLASSES)
@@ -282,9 +328,10 @@ function routeNode(
         }
         if (upCaches.length) add(splitEqual(upCaches), cls, 1, "write"); // invalidation
       }
-      for (const b of g.blobs) {
-        if (b.node.kind !== "object_storage") continue;
-        const share = b.node.config.share / g.blobs.length;
+      for (const b of [...g.blobs, ...g.searches]) {
+        if (b.node.kind !== "object_storage" && b.node.kind !== "search") continue;
+        const n = b.node.kind === "search" ? g.searches.length : g.blobs.length;
+        const share = b.node.config.share / n;
         add([{ child: b, w: 1 }], "read", share, "read");
         add([{ child: b, w: 1 }], "write", share, "write");
       }
@@ -304,6 +351,7 @@ function routeNode(
       for (const cls of ["async", "write", "read"] as const) {
         if (g.primaries.length) add(splitEqual(live(g.primaries)), cls, 1 - f, "async");
         for (const nq of g.nosqls) add([{ child: nq, w: 1 }], cls, 1 - f, "write");
+        for (const sr of g.searches) add([{ child: sr, w: 1 }], cls, 1 - f, "write"); // indexing
         if (g.queues.length) add(splitEqual(live(g.queues)), cls, 1 - f, "write");
         if (g.dlqs.length) add(splitEqual(live(g.dlqs)), cls, f, "write");
         if (upCaches.length) add(splitEqual(upCaches), cls, 1 - f, "write");
@@ -346,7 +394,88 @@ interface OwnLatency {
   var: ClassVec;
 }
 
+/**
+ * Instances an autoscaler wants for a pool running `current` instances at `demand`.
+ * A dead band around the target keeps it from flapping by one instance.
+ */
+export function desiredInstances(current: number, demand: number, min: number, max: number, steady = false): number {
+  const d = Number.isFinite(demand) ? Math.min(demand, 50) : 50;
+  const raw = Math.ceil((current * d) / AUTOSCALE_TARGET - 1e-9);
+  let want = current;
+  if (steady) want = raw;
+  else if (d > AUTOSCALE_TARGET * 1.15) want = Math.max(current + 1, raw);
+  else if (d < AUTOSCALE_TARGET * 0.7) want = raw;
+  return Math.min(max, Math.max(min, want));
+}
+
+type Autoscaled = Extract<SimNode, { kind: "app" | "worker" }>;
+const isAutoscaled = (n: SimNode): n is Autoscaled => (n.kind === "app" || n.kind === "worker") && n.config.autoscale;
+
+/** Graph with every autoscaled pool resized to the instances it currently runs. */
+function scaledGraph(graph: SimGraph, scaled: Record<string, number>): SimGraph {
+  return {
+    ...graph,
+    nodes: graph.nodes.map((n) => {
+      if (!isAutoscaled(n)) return n;
+      const min = n.config.instances;
+      const max = Math.max(min, n.config.maxInstances);
+      const cur = Math.min(max, Math.max(min, Math.floor((scaled[n.id] ?? min) + 1e-9)));
+      return { ...n, config: { ...n.config, instances: cur } } as SimNode;
+    }),
+  };
+}
+
+/**
+ * Simulates the graph at its current state. Autoscaled pools that have no running
+ * size yet start at the size their load needs; circuit breakers open on calls to
+ * dependencies failing more than half the time (decided on the unprotected flows).
+ */
 export function simulate(graph: SimGraph, state: SimState = emptyState()): SimResult {
+  const pools = graph.nodes.filter(isAutoscaled);
+  const scaled: Record<string, number> = { ...(state.scaled ?? {}) };
+  let result = simulateOnce(scaledGraph(graph, scaled), state, new Set());
+  const unset = pools.filter((n) => scaled[n.id] === undefined);
+  for (let i = 0; i < 4 && unset.length; i++) {
+    let changed = false;
+    for (const n of unset) {
+      const m = result.nodes[n.id];
+      const cur = Math.floor(scaled[n.id] ?? n.config.instances);
+      const want = desiredInstances(cur, m.demand, n.config.instances, Math.max(n.config.instances, n.config.maxInstances), true);
+      if (want !== scaled[n.id]) changed = true;
+      scaled[n.id] = want;
+    }
+    if (!changed) break;
+    result = simulateOnce(scaledGraph(graph, scaled), state, new Set());
+  }
+
+  const open = new Set<string>();
+  for (const n of graph.nodes) {
+    if (n.kind !== "app" || !n.config.circuitBreaker || n.down) continue;
+    for (const e of graph.edges)
+      if (e.source === n.id && (result.nodes[e.target]?.failRate ?? 0) > BREAKER_THRESHOLD && result.edges[e.id] && !result.edges[e.id].async)
+        open.add(e.id);
+  }
+  const sized = scaledGraph(graph, scaled);
+  if (open.size) result = simulateOnce(sized, state, open);
+
+  for (const n of pools) {
+    const m = result.nodes[n.id];
+    const min = n.config.instances;
+    const max = Math.max(min, n.config.maxInstances);
+    const current = (sized.nodes.find((x) => x.id === n.id) as Autoscaled).config.instances;
+    m.autoscale = {
+      current,
+      desired: n.down ? current : desiredInstances(current, m.demand, min, max),
+      min,
+      max,
+      avgInstances: desiredInstances(current, m.demand * AVG_TO_PEAK, min, max, true),
+    };
+  }
+  result.cost = estimateCost(graph, result);
+  return result;
+}
+
+function simulateOnce(graph: SimGraph, state: SimState, open: Set<string>): SimResult {
   const { byId, order, children, cycleEdges, edges } = normalizeGraph(graph);
 
   const arrivals = new Map<string, ClassVec>();
@@ -420,10 +549,23 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
       demand = external.quotaUse;
     }
 
+    let realtime: NodeMetrics["realtime"];
+    let connKeep = 1;
+    if (node.kind === "realtime") {
+      const limit = Math.max(0, node.config.instances) * connectionsPerInstance(node.config.tier);
+      // Users who cannot hold a connection cannot send messages either.
+      const connections = lambda * node.config.msgIntervalSec;
+      connKeep = connections > limit ? limit / connections : 1;
+      realtime = { connections, connectionLimit: limit, deliveriesPerSec: 0 };
+      if (connKeep < 1) demand = Math.max(demand, connections / Math.max(1, limit));
+    }
+
     let keep = 1;
     if (node.down) keep = 0;
     else if (external) keep = 1 - external.callFailRate;
     else if (!managed && demand > 1) keep = 1 / demand;
+    // Over the connection limit: rejected users' messages fail, on top of any push overload.
+    if (!node.down && connKeep < 1) keep = Math.min(keep, connKeep * Math.min(1, servers / Math.max(1e-9, erlangs)));
     const served: ClassVec = {
       read: admitted.read * keep,
       write: admitted.write * keep,
@@ -494,8 +636,9 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
         };
       } else {
         routes = routeNode(node, kids, lost, served, (cid) => children.get(cid) ?? []);
+        for (const r of routes) if (open.has(r.edgeId) && !r.detached) r.tripped = true;
         for (const r of routes) {
-          const rate = served[r.from] * r.fraction;
+          const rate = served[r.from] * r.fraction * (r.tripped ? BREAKER_PROBE : 1);
           if (rate <= 0) continue;
           arrivals.get(r.target)![r.to] += rate;
           edgeFlow.get(r.edgeId)![r.to] += rate;
@@ -543,6 +686,8 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
       lostRps: node.kind === "worker" ? lost.rps : undefined,
       external,
       hotShardShare: node.kind === "nosql" ? hotShardShare(node.config) : undefined,
+      realtime: realtime && { ...realtime, deliveriesPerSec: node.kind === "realtime" ? servedTotal * node.config.fanout : 0 },
+      openCircuits: routes.some((r) => r.tripped) ? [...new Set(routes.filter((r) => r.tripped).map((r) => r.target))] : undefined,
     };
   }
 
@@ -558,6 +703,9 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
     const L = { ...own.p50 };
     const V = { ...own.var };
     const F = zero();
+    const self = byId.get(id)!;
+    const timeoutMs = self.kind === "app" ? self.config.timeoutMs : 0;
+    let worstTimeout = 0;
     for (const cls of FLOW_CLASSES) {
       let downstreamFail = 0;
       let fanoutOk = 1;
@@ -565,8 +713,23 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
       let slowestVar = 0;
       for (const r of routes) {
         if (r.from !== cls) continue;
-        const l = r.fraction * e50.get(r.target)![r.to];
-        const v = r.fraction * eVar.get(r.target)![r.to];
+        let t50 = e50.get(r.target)![r.to] + (r.extraMs ?? 0);
+        let tVar = eVar.get(r.target)![r.to];
+        let f = fail.get(r.target)![r.to];
+        if (r.tripped) {
+          // Open breaker: most calls fail in about a millisecond, probes see the real dependency.
+          t50 = BREAKER_PROBE * t50 + (1 - BREAKER_PROBE) * 1;
+          tVar = BREAKER_PROBE * tVar;
+          f = 1 - BREAKER_PROBE + BREAKER_PROBE * f;
+        } else if (timeoutMs > 0 && t50 > 0) {
+          const pT = timeoutShare(t50, Math.sqrt(tVar), timeoutMs);
+          worstTimeout = Math.max(worstTimeout, pT);
+          f = f + (1 - f) * pT;
+          t50 = Math.min(t50, timeoutMs);
+          tVar = Math.min(tVar, Math.max(0, timeoutMs - t50) ** 2);
+        }
+        const l = r.fraction * t50;
+        const v = r.fraction * tVar;
         if (r.parallel) {
           slowest50 = Math.max(slowest50, l);
           slowestVar = Math.max(slowestVar, v);
@@ -574,7 +737,6 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
           L[cls] += l;
           V[cls] += v;
         }
-        const f = fail.get(r.target)![r.to];
         // Fan-out calls fail independently: the request survives only if every call does.
         if (r.fanout) fanoutOk *= 1 - Math.min(1, r.fraction * f);
         else downstreamFail += r.fraction * f;
@@ -589,6 +751,7 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
     fail.set(id, F);
 
     const m = metrics[id];
+    if (timeoutMs > 0) m.timeoutRate = worstTimeout;
     const w = m.inRps > 0 ? m.arrivals : ({ read: 1, write: 0, async: 0, repl: 0 } as ClassVec);
     const wt = sum(w);
     const avg = (v: ClassVec) => FLOW_CLASSES.reduce((a, c) => a + v[c] * w[c], 0) / wt;
@@ -679,8 +842,23 @@ export function simulate(graph: SimGraph, state: SimState = emptyState()): SimRe
     cost: { total: 0, byCategory: { compute: 0, database: 0, cache: 0, messaging: 0, network: 0, storage: 0 }, lines: [] },
     cycleEdges,
   };
-  result.cost = estimateCost(graph, result);
   return result;
+}
+
+/** Standard normal CDF (Abramowitz–Stegun 7.1.26 via erf). */
+function normCdf(z: number): number {
+  const x = Math.abs(z) / Math.SQRT2;
+  const t = 1 / (1 + 0.3275911 * x);
+  const erf = 1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x);
+  return z >= 0 ? (1 + erf) / 2 : (1 - erf) / 2;
+}
+
+/** Share of calls slower than `timeoutMs`, fitting a log-normal to the call's p50 and p99 − p50 spread. */
+export function timeoutShare(p50: number, spread: number, timeoutMs: number): number {
+  if (timeoutMs <= 0 || p50 <= 0) return 0;
+  const p99 = p50 + spread;
+  const sigma = Math.max(0.05, Math.log(p99 / p50) / 2.326);
+  return 1 - normCdf((Math.log(timeoutMs) - Math.log(p50)) / sigma);
 }
 
 /**
@@ -697,5 +875,17 @@ export function stepState(graph: SimGraph, state: SimState, result: SimResult, d
     const retentionCap = Math.max(m.servedRps, 1) * n.config.retentionHours * 3600;
     if (next > 0.5) backlog[n.id] = Math.min(next, retentionCap);
   }
-  return { backlog };
+  // Autoscalers: new instances take about a minute to boot (+50% of the pool per minute);
+  // scale-in is slower (−10% per minute) so a brief lull does not drop capacity.
+  const scaled: Record<string, number> = {};
+  for (const n of graph.nodes) {
+    const a = result.nodes[n.id]?.autoscale;
+    if (!a) continue;
+    const cur = Math.min(a.max, Math.max(a.min, state.scaled?.[n.id] ?? a.current));
+    scaled[n.id] =
+      a.desired > cur
+        ? Math.min(a.desired, cur + (dtSec * Math.max(1, cur * 0.5)) / 60)
+        : Math.max(a.desired, cur - (dtSec * Math.max(1, cur * 0.1)) / 60);
+  }
+  return { backlog, scaled };
 }

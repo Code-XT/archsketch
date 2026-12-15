@@ -861,6 +861,55 @@ body {
   color: var(--color-dim);
 }
 
+/* Per-endpoint results */
+.endpoints {
+  margin: 1rem 0 0.25rem;
+}
+.endpoints h3 {
+  font-size: 0.8125rem;
+  font-weight: 650;
+  margin-bottom: 0.4rem;
+}
+.endpoints table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+.endpoints th,
+.endpoints td {
+  padding: 0.3rem 0.25rem;
+  border-bottom: 1px solid var(--color-rule);
+  text-align: right;
+}
+.endpoints thead th {
+  color: var(--color-dim);
+  font-weight: 500;
+}
+.endpoints th[scope="row"],
+.endpoints thead th:first-child {
+  text-align: left;
+}
+.endpoints .is-bad {
+  color: var(--color-bad);
+}
+.endpoints .is-warn {
+  color: var(--color-warn);
+}
+.linklike {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--color-chalk);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.linklike:hover {
+  text-decoration: underline;
+}
+
 /* ---------- Review drawer ---------- */
 .drawer {
   grid-area: side;

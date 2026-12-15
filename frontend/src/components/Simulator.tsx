@@ -40,6 +40,7 @@ import { FlowEdgeView } from "./FlowEdgeView";
 import { ChaosControls } from "./ChaosControls";
 import { CostBreakdown } from "./CostBreakdown";
 import { DesignsPanel, type CurrentDesign } from "./DesignsPanel";
+import { EndpointTable } from "./EndpointTable";
 import { Inspector } from "./Inspector";
 import { DRAG_MIME, Palette } from "./Palette";
 import { ShareMenu } from "./ShareMenu";
@@ -114,7 +115,11 @@ function Workbench() {
   useEffect(() => {
     const t = window.setInterval(() => {
       const { graph: g, simState: s, result: r } = live.current;
-      const active = Object.values(r.nodes).some((m) => m.queue && (m.queue.backlog > 0 || m.queue.growthRps > 0.5));
+      const active = Object.values(r.nodes).some(
+        (m) =>
+          (m.queue && (m.queue.backlog > 0 || m.queue.growthRps > 0.5)) ||
+          (m.autoscale && m.autoscale.desired !== m.autoscale.current),
+      );
       if (!active) return;
       setSimState(stepState(g, s, r, SIM_SECONDS_PER_TICK));
       setSimSeconds((x) => x + SIM_SECONDS_PER_TICK);
@@ -533,6 +538,7 @@ function Workbench() {
                 dropping requests.
               </p>
               {simSeconds > 0 && <p className="overview__clock">Simulated time: {Math.round(simSeconds)} s</p>}
+              <EndpointTable clients={clients} result={result} onSelect={selectNode} />
               <CostBreakdown cost={result.cost} />
             </div>
           )}

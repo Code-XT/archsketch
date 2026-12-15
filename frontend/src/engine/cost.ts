@@ -18,6 +18,8 @@ export const PRICES = {
   redis: { small: 50, medium: 160, large: 320, xlarge: 640 } as Record<Tier, number>,
   /** One NoSQL node (a copy of one shard), DynamoDB-provisioned / Cassandra-node equivalent. */
   nosqlNode: { small: 60, medium: 120, large: 240, xlarge: 480 } as Record<Tier, number>,
+  /** Managed OpenSearch data node with its storage. */
+  searchNode: { small: 110, medium: 260, large: 520, xlarge: 1040 } as Record<Tier, number>,
   kafkaBroker: 150,
   kafkaPerMillionMsgs: 0.01,
   lbBase: 22,
@@ -45,10 +47,23 @@ export function estimateCost(graph: SimGraph, result: SimResult): CostBreakdown 
     const inRps = m?.inRps ?? 0;
     switch (n.kind) {
       case "app":
-        push(n.id, `${n.label}: ${n.config.instances}× ${n.config.tier}`, "compute", n.config.instances * PRICES.instance[n.config.tier]);
+      case "worker": {
+        // Autoscaled pools are billed for what they run at average load, not at peak.
+        const a = m?.autoscale;
+        const count = a ? a.avgInstances : n.config.instances;
+        const label = a ? `${n.label}: ~${count}× ${n.config.tier} on average (autoscaled ${a.min}–${a.max})` : `${n.label}: ${count}× ${n.config.tier}`;
+        push(n.id, label, "compute", count * PRICES.instance[n.config.tier]);
         break;
-      case "worker":
+      }
+      case "realtime": {
         push(n.id, `${n.label}: ${n.config.instances}× ${n.config.tier}`, "compute", n.config.instances * PRICES.instance[n.config.tier]);
+        // Pushes are small (~0.5 KB with framing).
+        const gb = (monthlyRequests(m?.realtime?.deliveriesPerSec ?? 0) * 0.5) / (1024 * 1024);
+        push(n.id, `${n.label}: ${Math.round(gb).toLocaleString("en-US")} GB of pushes`, "network", gb * PRICES.egressPerGb);
+        break;
+      }
+      case "search":
+        push(n.id, `${n.label}: ${n.config.nodes} × ${n.config.tier} data nodes`, "database", n.config.nodes * PRICES.searchNode[n.config.tier]);
         break;
       case "db_primary": {
         const inst = PRICES.postgres[n.config.tier] * (n.config.standby ? 2 : 1);

@@ -1,6 +1,10 @@
 import type { NodeKind } from "@/engine/types";
 
-export type Field =
+/** Shown only while the boolean config field `when` is on. */
+type Cond = { when?: string };
+
+export type Field = Cond &
+  (
   | {
       key: string;
       label: string;
@@ -9,10 +13,11 @@ export type Field =
       max: number;
       step: number;
       scale?: "log";
-      unit?: "pct" | "rps" | "s" | "kb" | "gb" | "ms" | "quota" | "usdPerM";
+      unit?: "pct" | "rps" | "s" | "kb" | "gb" | "ms" | "quota" | "usdPerM" | "timeout" | "conns";
     }
   | { key: string; label: string; type: "toggle"; hint?: string }
-  | { key: string; label: string; type: "select"; options: { value: string; label: string }[] };
+  | { key: string; label: string; type: "select"; options: { value: string; label: string }[] }
+  );
 
 const tier: Field = {
   key: "tier",
@@ -51,6 +56,8 @@ export const FIELDS: Record<NodeKind, Field[]> = {
   app: [
     { key: "instances", label: "Instances", type: "slider", min: 1, max: 60, step: 1 },
     tier,
+    { key: "autoscale", label: "Autoscaling", type: "toggle", hint: "Add instances under load; instances above becomes the minimum" },
+    { key: "maxInstances", label: "Maximum instances", type: "slider", min: 1, max: 200, step: 1, when: "autoscale" },
     {
       key: "calls",
       label: "Calls to other services",
@@ -61,6 +68,8 @@ export const FIELDS: Record<NodeKind, Field[]> = {
         { value: "sequential", label: "All, one after another" },
       ],
     },
+    { key: "timeoutMs", label: "Call timeout", type: "slider", min: 0, max: 10000, step: 100, unit: "timeout" },
+    { key: "circuitBreaker", label: "Circuit breaker", type: "toggle", hint: "Fail fast while a dependency fails most calls" },
   ],
   queue: [
     { key: "brokers", label: "Brokers", type: "slider", min: 1, max: 12, step: 1 },
@@ -71,6 +80,8 @@ export const FIELDS: Record<NodeKind, Field[]> = {
     { key: "instances", label: "Instances", type: "slider", min: 1, max: 60, step: 1 },
     tier,
     { key: "failureRate", label: "Permanent failures", type: "slider", min: 0, max: 0.2, step: 0.001, unit: "pct" },
+    { key: "autoscale", label: "Autoscaling", type: "toggle", hint: "Add consumers while the queue falls behind" },
+    { key: "maxInstances", label: "Maximum instances", type: "slider", min: 1, max: 200, step: 1, when: "autoscale" },
   ],
   cache: [
     { key: "hitRate", label: "Hit rate", type: "slider", min: 0, max: 0.99, step: 0.01, unit: "pct" },
@@ -99,6 +110,31 @@ export const FIELDS: Record<NodeKind, Field[]> = {
     { key: "errorRate", label: "Provider errors", type: "slider", min: 0, max: 0.5, step: 0.001, unit: "pct" },
     { key: "quotaRps", label: "Quota", type: "slider", min: 0, max: 50000, step: 100, unit: "quota" },
     { key: "retries", label: "Retries per failed call", type: "slider", min: 0, max: 5, step: 1 },
-    { key: "pricePerMillion", label: "Price", type: "slider", min: 0, max: 500, step: 1, unit: "usdPerM" },
+    { key: "pricePerMillion", label: "Price", type: "slider", min: 0, max: 10000, step: 10, unit: "usdPerM" },
+  ],
+  geo: [
+    {
+      key: "mode",
+      label: "Routing",
+      type: "select",
+      options: [
+        { value: "active_active", label: "Active-active: nearest healthy region" },
+        { value: "failover", label: "Failover: first region, then the next" },
+      ],
+    },
+    { key: "crossRegionMs", label: "Extra latency to a far region", type: "slider", min: 0, max: 300, step: 5, unit: "ms" },
+  ],
+  realtime: [
+    { key: "msgIntervalSec", label: "Each user sends a message every", type: "slider", min: 1, max: 3600, step: 1, scale: "log", unit: "s" },
+    { key: "fanout", label: "Recipients per message", type: "slider", min: 1, max: 10000, step: 1, scale: "log" },
+    { key: "instances", label: "Instances", type: "slider", min: 1, max: 100, step: 1 },
+    tier,
+  ],
+  search: [
+    { key: "nodes", label: "Data nodes", type: "slider", min: 1, max: 50, step: 1 },
+    tier,
+    { key: "shards", label: "Shards per index", type: "slider", min: 1, max: 100, step: 1 },
+    { key: "replicas", label: "Replicas of each shard", type: "slider", min: 0, max: 3, step: 1 },
+    { key: "share", label: "Requests that search or index", type: "slider", min: 0, max: 1, step: 0.01, unit: "pct" },
   ],
 };

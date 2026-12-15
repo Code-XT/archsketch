@@ -1,9 +1,10 @@
 "use client";
-import { useId } from "react";
+import { useId, useState } from "react";
 import { SPECS, sanitizeConfig } from "@/engine/catalog";
-import type { NodeKind, NodeMetrics } from "@/engine/types";
+import type { ExternalConfig, NodeKind, NodeMetrics } from "@/engine/types";
 import { FIELDS, type Field } from "@/lib/fields";
 import { fmtDuration, fmtMs, fmtPct, fmtRps } from "@/lib/format";
+import { PROVIDERS, providerById } from "@/lib/providers";
 import type { ArchData, ArchNode } from "@/lib/graph";
 import { KindIcon } from "./KindIcon";
 import { STATUS_COLOR, STATUS_TEXT } from "./ArchNodeView";
@@ -34,7 +35,11 @@ function formatValue(field: Extract<Field, { type: "slider" }>, v: number): stri
     case "quota":
       return v > 0 ? `${fmtRps(v)} calls/s` : "No quota";
     case "usdPerM":
-      return v > 0 ? `$${v} per million calls` : "Not billed per call";
+      return v > 0 ? `$${v.toLocaleString("en-US")} per million calls` : "Not billed per call";
+    case "timeout":
+      return v > 0 ? fmtMs(v) : "None (waits forever)";
+    case "conns":
+      return fmtRps(v);
     default:
       return String(v);
   }
@@ -143,10 +148,74 @@ export function NodeStats({ m, kind }: { m: NodeMetrics; kind: NodeKind }) {
         </>
       )}
       {m.hotShardShare !== undefined && <Stat label="Hottest shard" value={`${fmtPct(m.hotShardShare, 0)} of traffic`} />}
+      {m.autoscale && (
+        <Stat
+          label="Instances running"
+          value={
+            m.autoscale.desired > m.autoscale.current
+              ? `${m.autoscale.current}, starting ${m.autoscale.desired - m.autoscale.current} more`
+              : m.autoscale.desired < m.autoscale.current
+                ? `${m.autoscale.current}, scaling in to ${m.autoscale.desired}`
+                : `${m.autoscale.current} of ${m.autoscale.min}–${m.autoscale.max}`
+          }
+          tone={m.autoscale.current >= m.autoscale.max && m.demand > 0.85 ? "bad" : m.autoscale.desired > m.autoscale.current ? "warn" : undefined}
+        />
+      )}
+      {m.realtime && (
+        <>
+          <Stat
+            label="Connections"
+            value={`${fmtRps(m.realtime.connections)} of ${fmtRps(m.realtime.connectionLimit)}`}
+            tone={m.realtime.connections > m.realtime.connectionLimit ? "bad" : m.realtime.connections > m.realtime.connectionLimit * 0.85 ? "warn" : undefined}
+          />
+          <Stat label="Pushes" value={`${fmtRps(m.realtime.deliveriesPerSec)}/s`} />
+        </>
+      )}
+      {m.timeoutRate !== undefined && m.timeoutRate > 0.0005 && (
+        <Stat label="Slowest call timing out" value={fmtPct(m.timeoutRate, 1)} tone={m.timeoutRate > 0.01 ? "bad" : "warn"} />
+      )}
+      {m.openCircuits && <Stat label="Circuit open to" value={m.openCircuits.length === 1 ? "1 dependency" : `${m.openCircuits.length} dependencies`} tone="warn" />}
       {m.lostRps !== undefined && m.lostRps > 0.01 && (
         <Stat label="Lost (no DLQ)" value={`${fmtRps(m.lostRps)} msg/s`} tone="bad" />
       )}
     </dl>
+  );
+}
+
+function ProviderPicker({ onPick }: { onPick: (label: string, config: ExternalConfig) => void }) {
+  const id = useId();
+  const [picked, setPicked] = useState("");
+  const p = providerById(picked);
+  return (
+    <div className="field">
+      <label className="field__label" htmlFor={id}>
+        Fill in from a known provider
+      </label>
+      <select
+        id={id}
+        value={picked}
+        onChange={(e) => {
+          setPicked(e.target.value);
+          const chosen = providerById(e.target.value);
+          if (chosen) onPick(chosen.name, { ...chosen.config });
+        }}
+      >
+        <option value="">Choose a provider…</option>
+        {PROVIDERS.map((x) => (
+          <option key={x.id} value={x.id}>
+            {x.name}: {x.use}
+          </option>
+        ))}
+      </select>
+      {p && (
+        <p className="field__hint">
+          {p.note} Latency and error rate are typical estimates.{" "}
+          <a href={p.source} target="_blank" rel="noreferrer">
+            Provider docs
+          </a>
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -193,7 +262,10 @@ export function Inspector({ node, metrics, onChange, onDelete, children }: Inspe
 
       <section className="inspector__section" aria-label="Configuration">
         <h3>Configuration</h3>
-        {FIELDS[kind].map((f) => (
+        {kind === "external" && <ProviderPicker onPick={(label, config) => onChange(node.id, { label, config })} />}
+        {FIELDS[kind]
+          .filter((f) => !f.when || (node.data.config as unknown as Record<string, unknown>)[f.when])
+          .map((f) => (
           <FieldControl
             key={f.key}
             field={f}

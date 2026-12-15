@@ -16,7 +16,10 @@ export type NodeKind =
   | "db_replica"
   | "object_storage"
   | "nosql"
-  | "external";
+  | "external"
+  | "geo"
+  | "realtime"
+  | "search";
 
 export type Tier = "small" | "medium" | "large" | "xlarge";
 export const TIERS: readonly Tier[] = ["small", "medium", "large", "xlarge"];
@@ -42,7 +45,19 @@ export interface LbConfig {
 }
 /** How a service calls several downstream services (other services or third-party APIs). */
 export type CallMode = "split" | "sequential" | "parallel";
-export interface AppConfig {
+/** Autoscaling fields shared by app servers and worker pools; `instances` is the minimum. */
+export interface ScalingConfig {
+  autoscale: boolean;
+  maxInstances: number;
+}
+/** Protection on calls to other services (synchronous calls only). */
+export interface CallGuardConfig {
+  /** Give up on a call after this long (0 = wait forever). */
+  timeoutMs: number;
+  /** Fail fast while a dependency is failing most calls, instead of piling on. */
+  circuitBreaker: boolean;
+}
+export interface AppConfig extends ScalingConfig, CallGuardConfig {
   instances: number;
   tier: Tier;
   /**
@@ -58,7 +73,7 @@ export interface QueueConfig {
   deadLetter: boolean;
   retentionHours: number;
 }
-export interface WorkerConfig {
+export interface WorkerConfig extends ScalingConfig {
   instances: number;
   tier: Tier;
   /** Fraction of messages that fail permanently (poison / declined) and go to the DLQ. */
@@ -109,6 +124,35 @@ export interface ExternalConfig {
   pricePerMillion: number;
 }
 
+export interface GeoConfig {
+  /** active_active: users go to their nearest healthy region. failover: one region serves, the next takes over. */
+  mode: "active_active" | "failover";
+  /** Extra latency for users served by a region far from them (failover traffic). */
+  crossRegionMs: number;
+}
+export interface RealtimeConfig {
+  instances: number;
+  tier: Tier;
+  /**
+   * Seconds between two messages from the same user. Connected users = message
+   * rate × this, so connections follow traffic (spikes, regional failover).
+   */
+  msgIntervalSec: number;
+  /** Recipients each inbound message is pushed to (chat room size, followers online...). */
+  fanout: number;
+}
+export interface SearchConfig {
+  /** Data nodes in the cluster. */
+  nodes: number;
+  tier: Tier;
+  /** Primary shards per index. Every query touches all of them. */
+  shards: number;
+  /** Replica copies of each shard. Add read capacity and redundancy; every write is indexed on each. */
+  replicas: number;
+  /** Fraction of upstream requests that search (reads) or index (writes). */
+  share: number;
+}
+
 export interface NodeConfigMap {
   client: ClientConfig;
   cdn: CdnConfig;
@@ -123,6 +167,9 @@ export interface NodeConfigMap {
   object_storage: ObjectStorageConfig;
   nosql: NoSqlConfig;
   external: ExternalConfig;
+  geo: GeoConfig;
+  realtime: RealtimeConfig;
+  search: SearchConfig;
 }
 
 export interface XY {
@@ -207,6 +254,14 @@ export interface NodeMetrics {
   external?: { attemptsRps: number; quotaUse: number; callFailRate: number };
   /** NoSQL store: share of traffic on the hottest shard. */
   hotShardShare?: number;
+  /** Autoscaled pools: instances running now, the target, and the configured bounds. */
+  autoscale?: { current: number; desired: number; min: number; max: number; avgInstances: number };
+  /** WebSocket gateway: connections held vs. what the instances can hold, and pushes per second. */
+  realtime?: { connections: number; connectionLimit: number; deliveriesPerSec: number };
+  /** Calls this service has stopped making because their circuit breaker is open (target node ids). */
+  openCircuits?: string[];
+  /** Fraction of this service's calls that time out. */
+  timeoutRate?: number;
 }
 
 export interface EdgeMetrics {
@@ -257,4 +312,6 @@ export interface SimResult {
 export interface SimState {
   /** Queue backlog (messages) by queue node id. */
   backlog: Record<string, number>;
+  /** Instances currently running for autoscaled pools (may lag behind the target). */
+  scaled?: Record<string, number>;
 }

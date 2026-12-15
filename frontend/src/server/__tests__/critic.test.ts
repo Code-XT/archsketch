@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { SPECS } from "@/engine/catalog";
 import { presetById } from "@/engine/presets";
 import { sanitizeGraph } from "@/engine/schema";
 import { critique, parseCritique } from "../critic";
@@ -125,7 +126,7 @@ describe("sanitizeGraph", () => {
     const g = sanitizeGraph(
       JSON.parse('{"nodes":[{"id":"a","kind":"app","config":{"constructor":1,"__proto__":{"x":1},"toString":"y"}}],"edges":[]}'),
     )!;
-    expect(g.nodes[0].config).toEqual({ instances: 2, tier: "medium", calls: "split" });
+    expect(g.nodes[0].config).toEqual(SPECS.app.defaults);
     expect(({} as Record<string, unknown>).x).toBeUndefined();
   });
 

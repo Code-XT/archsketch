@@ -9,9 +9,9 @@
  * whose failure would stampede the database.
  */
 import { capacityRps, simulate } from "./simulate";
-import { hotShardShare, nextTier, SPECS, TIER_MULT } from "./catalog";
+import { connectionsPerInstance, hotShardShare, nextTier, SPECS, TIER_MULT } from "./catalog";
 import { freshId, type GraphFix, type PatchOp } from "./patch";
-import type { NodeKind, SimGraph, SimNode, SimResult, Tier } from "./types";
+import type { NodeKind, NodeMetrics, SimGraph, SimNode, SimResult, Tier } from "./types";
 
 export type Severity = "critical" | "warning" | "info";
 
@@ -52,6 +52,10 @@ export function internallyRedundant(n: SimNode): boolean {
       return n.config.brokers >= 3;
     case "nosql":
       return n.config.replication >= 2;
+    case "realtime":
+      return n.config.instances >= 2;
+    case "search":
+      return n.config.nodes >= 2 && n.config.replicas >= 1;
     default:
       return SPECS[n.kind].managed;
   }
@@ -70,17 +74,31 @@ function redundancyFix(n: SimNode): GraphFix | undefined {
       return { label: "Use a 3-broker quorum", ops: [{ op: "update", id: n.id, config: { brokers: 3 } }] };
     case "nosql":
       return { label: "Keep 3 copies of every shard", ops: [{ op: "update", id: n.id, config: { replication: 3 } }] };
+    case "realtime":
+      return { label: `Run ${n.label} on 2+ instances`, ops: [{ op: "update", id: n.id, config: { instances: 2 } }] };
+    case "search":
+      return {
+        label: "Run 3 nodes with a replica of every shard",
+        ops: [{ op: "update", id: n.id, config: { nodes: Math.max(3, n.config.nodes), replicas: 1 } }],
+      };
     default:
       return undefined;
   }
 }
 
 /** Fix that brings a saturated component back under TARGET_UTIL, if one exists. */
-function scaleFix(g: SimGraph, n: SimNode, demand: number): GraphFix | undefined {
+function scaleFix(g: SimGraph, n: SimNode, demand: number, m?: NodeMetrics): GraphFix | undefined {
   const need = demand / TARGET_UTIL;
   switch (n.kind) {
     case "app":
     case "worker": {
+      if (n.config.autoscale && m?.autoscale) {
+        const maxInstances = Math.min(200, Math.max(n.config.maxInstances + 1, Math.ceil(m.autoscale.current * need)));
+        return {
+          label: `Let ${n.label} scale to ${maxInstances} instances`,
+          ops: [{ op: "update", id: n.id, config: { maxInstances } }],
+        };
+      }
       let instances = Math.ceil(n.config.instances * need);
       let tier: Tier = n.config.tier;
       while (instances > 40 && nextTier(tier)) {
@@ -122,6 +140,15 @@ function scaleFix(g: SimGraph, n: SimNode, demand: number): GraphFix | undefined
       const t = nextTier(n.config.tier);
       if (t && demand / 2 <= 1) return { label: `Resize ${n.label} nodes to ${t}`, ops: [{ op: "update", id: n.id, config: { tier: t } }] };
       return undefined;
+    }
+    case "realtime": {
+      const forConns = Math.ceil((m?.realtime?.connections ?? 0) / (connectionsPerInstance(n.config.tier) * 0.8));
+      const instances = Math.min(200, Math.max(n.config.instances + 1, Math.ceil(n.config.instances * need), forConns));
+      return { label: `Scale ${n.label} to ${instances} instances`, ops: [{ op: "update", id: n.id, config: { instances } }] };
+    }
+    case "search": {
+      const nodes = Math.min(100, Math.max(n.config.nodes + 1, Math.ceil(n.config.nodes * need)));
+      return { label: `Grow ${n.label} to ${nodes} nodes`, ops: [{ op: "update", id: n.id, config: { nodes } }] };
     }
     case "queue":
       return {
@@ -191,6 +218,19 @@ export function auditGraph(graph: SimGraph, result: SimResult = simulate(graph))
     const m = result.nodes[n.id];
     if (!m || n.down || SPECS[n.kind].managed || m.inRps <= 0) continue;
     if (n.kind === "worker") continue; // pull consumers are judged by their queue's backlog (rule 5)
+    const a = m.autoscale;
+    if (a && a.desired > a.current && m.demand > 0.85) {
+      // Still booting instances: the autoscaler is already on it.
+      add({
+        id: `scaling:${n.id}`,
+        rule: "scaling-out",
+        severity: "warning",
+        title: `${n.label} is scaling out from ${a.current} to ${a.desired} instances`,
+        detail: `New instances take about a minute to start, so a sudden spike is overloaded until they arrive (${pct(m.demand)} of capacity now). Keep more warm instances as the minimum if spikes are sudden.`,
+        nodeIds: [n.id],
+      });
+      continue;
+    }
     if (m.demand > 1) {
       add({
         id: `overload:${n.id}`,
@@ -199,7 +239,7 @@ export function auditGraph(graph: SimGraph, result: SimResult = simulate(graph))
         title: `${n.label} is overloaded and dropping ${rps(m.droppedRps)} rps`,
         detail: `Offered load is ${pct(m.demand)} of its capacity (${rps(m.capacityRps)} rps at the current mix). Requests above capacity time out, which is what turns the edges red.`,
         nodeIds: [n.id],
-        fix: scaleFix(graph, n, m.demand),
+        fix: scaleFix(graph, n, m.demand, m),
       });
     } else if (m.demand > 0.85) {
       add({
@@ -209,7 +249,7 @@ export function auditGraph(graph: SimGraph, result: SimResult = simulate(graph))
         title: `${n.label} is running at ${pct(m.demand)} utilisation`,
         detail: `Queueing delay grows sharply above ~80% (its own p99 is already ${Math.round(m.p99Ms)} ms). Any spike will tip it over.`,
         nodeIds: [n.id],
-        fix: scaleFix(graph, n, m.demand),
+        fix: scaleFix(graph, n, m.demand, m),
       });
     }
   }
@@ -254,7 +294,7 @@ export function auditGraph(graph: SimGraph, result: SimResult = simulate(graph))
     if (!(m.arrivals.write > 3000 || (m.demand > 0.7 && writeShare > 0.3))) continue;
     const writers = parentsOf(graph, n.id).filter((p) => kindOf(p) === "app");
     if (!writers.length) continue;
-    const perInstance = capacityRps({ id: "x", kind: "worker", label: "", config: { instances: 1, tier: "large", failureRate: 0 } }, "async");
+    const perInstance = capacityRps({ id: "x", kind: "worker", label: "", config: { ...SPECS.worker.defaults, instances: 1, tier: "large", failureRate: 0 } }, "async");
     const instances = Math.min(200, Math.max(2, Math.ceil((m.arrivals.write * 1.3) / perInstance)));
     const qId = freshId(graph, "write-queue");
     const wId = freshId(graph, "writers");
@@ -363,6 +403,8 @@ export function auditGraph(graph: SimGraph, result: SimResult = simulate(graph))
         stack.push(k);
       }
     }
+    // WebSocket gateways bound what they admit by their connection capacity.
+    if ([...reachable].some((id) => byId.get(id)!.kind === "realtime")) continue;
     const gateways = [...reachable].map((id) => byId.get(id)!).filter((n) => n.kind === "gateway");
     if (gateways.some((gw) => gw.kind === "gateway" && gw.config.rateLimit)) continue;
     const limit = Math.ceil((c.config.rps * 1.5) / 1000) * 1000;
@@ -530,6 +572,100 @@ export function auditGraph(graph: SimGraph, result: SimResult = simulate(graph))
         nodeIds: [n.id, ...syncCallers],
       });
     }
+  }
+
+  // ---- 14. WebSockets without a pub/sub backplane ---------------------------------
+  for (const n of graph.nodes) {
+    if (n.kind !== "realtime" || n.config.instances < 2) continue;
+    const kids = childrenOf(graph, n.id).map((id) => byId.get(id)!);
+    if (kids.some((k) => k.kind === "cache" || k.kind === "queue")) continue;
+    const id = freshId(graph, "pubsub");
+    add({
+      id: `pubsub:${n.id}`,
+      rule: "no-backplane",
+      severity: "warning",
+      title: `${n.label} has ${n.config.instances} instances but no pub/sub between them`,
+      detail:
+        "A message arrives on one instance, but its recipients are connected to all of them. Without a shared channel (Redis pub/sub, Kafka), users on the other instances never get it.",
+      nodeIds: [n.id],
+      fix: {
+        label: "Add a Redis pub/sub backplane",
+        ops: [
+          { op: "add", node: { id, kind: "cache", label: "Redis pub/sub", config: { hitRate: 0, ttlSec: 60, tier: "medium", replicas: 1 } } },
+          { op: "connect", source: n.id, target: id },
+        ],
+      },
+    });
+  }
+
+  // ---- 15. Regions that cannot absorb a neighbour's users -------------------------
+  for (const n of graph.nodes) {
+    if (n.kind !== "geo" || n.down || (result.nodes[n.id]?.inRps ?? 0) <= 0) continue;
+    const all = childrenOf(graph, n.id);
+    const regions = all.filter((id) => !byId.get(id)!.down);
+    if (all.length < 2) {
+      add({
+        id: `oneregion:${n.id}`,
+        rule: "single-region",
+        severity: "info",
+        title: `${n.label} has only one region to send users to`,
+        detail: "Connect a second region (its own load balancer and services) so a regional outage has somewhere to go.",
+        nodeIds: [n.id],
+      });
+      continue;
+    }
+    // With a region already down, the remaining one has nowhere to fail over to.
+    const tested = regions.length < 2 ? [] : n.config.mode === "failover" ? regions.slice(0, 1) : regions;
+    for (const r of tested) {
+      const probe = simulate({ ...graph, nodes: graph.nodes.map((x) => (x.id === r ? ({ ...x, down: true } as SimNode) : x)) });
+      const loss = baseline - probe.summary.successRate;
+      if (loss <= 0.01) continue;
+      add({
+        id: `regionloss:${r}`,
+        rule: "region-capacity",
+        severity: loss >= 0.25 ? "critical" : "warning",
+        title: `If ${byId.get(r)!.label} goes down, the other regions can't absorb its users`,
+        detail: `${pct(loss)} of requests would fail after failover. Every region needs headroom for the traffic it inherits (or autoscaling that reaches it).`,
+        nodeIds: [r],
+      });
+    }
+  }
+
+  // ---- 16. Calls to third-party APIs without a timeout ----------------------------
+  for (const n of graph.nodes) {
+    if (n.kind !== "app" || n.config.timeoutMs > 0 || (result.nodes[n.id]?.inRps ?? 0) <= 0) continue;
+    const apis = childrenOf(graph, n.id).map((id) => byId.get(id)!).filter((k) => k.kind === "external");
+    if (!apis.length) continue;
+    const slowest = Math.max(...apis.map((k) => (k.kind === "external" ? k.config.latencyMs : 0)));
+    const timeoutMs = Math.max(500, Math.ceil((slowest * 5) / 100) * 100);
+    add({
+      id: `notimeout:${n.id}`,
+      rule: "no-timeout",
+      severity: "info",
+      title: `${n.label} waits on ${apis.map((k) => k.label).join(", ")} with no timeout`,
+      detail: "When a provider slows down, requests hang for as long as it does. Give up after a few times its normal latency, and stop calling it while it is failing.",
+      nodeIds: [n.id, ...apis.map((k) => k.id)],
+      fix: {
+        label: `Add a ${timeoutMs >= 1000 ? `${timeoutMs / 1000} s` : `${timeoutMs} ms`} timeout and a circuit breaker`,
+        ops: [{ op: "update", id: n.id, config: { timeoutMs, circuitBreaker: true } }],
+      },
+    });
+  }
+
+  // ---- 17. Over-sharded search ----------------------------------------------------
+  for (const n of graph.nodes) {
+    if (n.kind !== "search" || n.config.shards <= n.config.nodes * 3) continue;
+    const m = result.nodes[n.id];
+    if (!m || m.arrivals.read <= 0) continue;
+    add({
+      id: `oversharded:${n.id}`,
+      rule: "over-sharded",
+      severity: "info",
+      title: `${n.label} has ${n.config.shards} shards on ${n.config.nodes} nodes`,
+      detail: "Every search touches every shard, so extra shards make each query more expensive. Keep shards close to the number of nodes unless the index is very large.",
+      nodeIds: [n.id],
+      fix: { label: `Use ${n.config.nodes} shards`, ops: [{ op: "update", id: n.id, config: { shards: n.config.nodes } }] },
+    });
   }
 
   // ---- 11. Hygiene: cycles, offline components, orphans ---------------------------
