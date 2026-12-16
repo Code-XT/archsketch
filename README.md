@@ -22,7 +22,7 @@ ArchSketch is a system design simulator, capacity planner and architecture criti
 - **Break things.** Select a component and choose *Simulate outage*, or spike any client 5× (*Flash sale 5×* spikes all of them). Load balancers route around dead backends. Reads fall back from replicas to the primary. A dead cache stampedes the database. A queue soaks up a spike while its backlog grows and then drains over simulated time.
 - **See the bill.** A monthly cost estimate is split into compute, managed DB, cache, messaging, network and storage, with line items.
 - **Get a review.** *Review* grades the design with an offline audit. Each finding comes with a one-click **auto-fix** that mutates the graph, such as adding a cache, buffering writes through Kafka, enabling a standby or scaling a pool. The AI review is optional. With a Groq or Gemini key configured, *Run AI review* sends the topology and its simulated metrics to their free tier for deeper advice. Without a key the button is not shown, and everything else, including the audit and its auto-fixes, works the same.
-- **Share.** *Copy link* compresses the whole design (topology, configs, chaos state and layout) into the URL, so nothing is uploaded. With the Go API deployed you can also save a short `?room=` link.
+- **Share.** *Copy full link* compresses the whole design (topology, configs, chaos state and layout) into the URL, so nothing is uploaded. With the Go API deployed, *Copy short link* saves a snapshot on the server and gives a short `?room=` URL instead. Later edits don't change a snapshot; sharing again makes a new link.
 
 ![A 5× flash sale on the payments pipeline: the API stays at 100% success while Kafka builds a backlog](docs/flash-sale.png)
 
@@ -112,7 +112,7 @@ npm run dev            # http://localhost:3000
 npm test               # 89 Vitest tests: engine, audit, patching, share codec, critic
 npm run build
 
-# Backend (optional: short room links and server-side validation)
+# Backend (optional: short links and server-side validation)
 cd backend
 go test ./...
 DATABASE_PATH=./data/archsketch.db ALLOWED_ORIGINS=http://localhost:3000 go run ./cmd/api
@@ -129,7 +129,7 @@ docker compose up --build
 | --- | --- | --- |
 | `GROQ_API_KEY`, `GROQ_MODEL` | frontend (server) | AI review via Groq (default model `llama-3.3-70b-versatile`) |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | frontend (server) | AI review via Gemini, also used as the fallback after Groq (default `gemini-2.5-flash`) |
-| `NEXT_PUBLIC_ROOMS_API_URL` | frontend (build time) | Base URL of the Go API; enables *Save as a short room link* |
+| `NEXT_PUBLIC_ROOMS_API_URL` | frontend (build time) | Base URL of the Go API; enables *Copy short link* |
 | `PORT`, `DATABASE_PATH` | backend | Listen port (8080); SQLite file, or `memory` |
 | `ALLOWED_ORIGINS` | backend | Comma-separated CORS allow-list |
 | `WRITES_PER_MIN`, `TRUST_PROXY` | backend | Per-IP POST limit (30/min); trust `X-Forwarded-For` only behind your own proxy |
@@ -149,7 +149,7 @@ Both free tiers are enough: one review is a single request of a few thousand tok
 - Every graph from a URL, a room, an API body or an LLM is sanitised: known kinds only, bounded ids and labels, clamped configs, size limits. Share links are size-capped before and after decompression.
 - The critic route re-simulates the graph server-side instead of trusting client metrics. It caps bodies at 256 KB while streaming, so chunked uploads are covered too, and bounds the SPOF probe to the 40 busiest components. It rate-limits at 8 reviews per client and 60 per instance per minute. Client IPs come from proxy headers only on Vercel or with `TRUST_PROXY=true`. The limiter is per instance and best-effort, so use your platform's firewall for hard limits.
 - The Go API caps bodies at 256 KB, rate-limits writes per IP, uses an exact-match CORS allow-list and parameterised SQL, and stores only normalised documents: known config keys, truncated labels, valid edges. A room quota protects the disk.
-- Room ids are random, 10 characters long (about 58 bits), and act as unguessable links. Rooms are public to anyone who has the link and never expire.
+- Short-link ids are random, 10 characters long (about 58 bits), and act as unguessable links. A short link is public to anyone who has it and never expires. (Internally they are called rooms: `?room=`, `/api/rooms`, `MAX_ROOMS`.)
 
 ## License
 

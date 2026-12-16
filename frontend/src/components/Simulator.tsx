@@ -204,11 +204,11 @@ function Workbench() {
           : setNotice("This share link is damaged or from an incompatible version. Showing a preset instead."),
       );
     } else if (room) {
-      if (!roomsEnabled) setNotice("Room links need the ArchSketch API, which this deployment does not have.");
+      if (!roomsEnabled) setNotice("Short links need the ArchSketch server, which this deployment does not have.");
       else
         loadRoom(room)
-          .then((g) => (g ? openDesign(g, { kind: "shared" }) : setNotice("That room does not exist or could not be read.")))
-          .catch(() => setNotice("The room server could not be reached."));
+          .then((g) => (g ? openDesign(g, { kind: "shared" }) : setNotice("That short link does not exist or could not be read.")))
+          .catch(() => setNotice("The short-link server could not be reached."));
     } else {
       let lastId: string | null = null;
       try {

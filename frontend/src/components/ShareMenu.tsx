@@ -53,7 +53,7 @@ export function ShareMenu({ getGraph }: { getGraph: () => SimGraph }) {
       const url = `${window.location.origin}${window.location.pathname}?room=${id}`;
       window.history.replaceState(null, "", `?room=${id}`);
       const ok = await copy(url);
-      setStatus({ text: ok ? "Room saved and link copied." : "Room saved. Copy this link:", url });
+      setStatus({ text: ok ? "Short link copied." : "Short link created. Copy it:", url });
     } catch (e) {
       setStatus({ text: e instanceof Error ? e.message : "Saving failed.", error: true });
     } finally {
@@ -78,15 +78,15 @@ export function ShareMenu({ getGraph }: { getGraph: () => SimGraph }) {
       {open && (
         <div className="share__pop" role="dialog" aria-label="Share this design">
           <button type="button" className="btn btn--primary" disabled={busy} onClick={copyLink}>
-            Copy link
+            Copy full link
           </button>
-          <p className="share__hint">Encodes the diagram, configs and chaos state into the URL. Nothing is uploaded.</p>
+          <p className="share__hint">Puts the whole design, settings and outages into a long URL. Nothing is uploaded.</p>
           {roomsEnabled && (
             <>
               <button type="button" className="btn" disabled={busy} onClick={saveAsRoom}>
-                Save as a short room link
+                Copy short link
               </button>
-              <p className="share__hint">Stores the design on the ArchSketch server under a short id.</p>
+              <p className="share__hint">Saves a snapshot on the ArchSketch server. Later edits don&rsquo;t change it; share again for a new link.</p>
             </>
           )}
           {status && (

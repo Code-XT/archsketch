@@ -12,9 +12,10 @@ export async function saveRoom(graph: SimGraph): Promise<string> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ graph }),
   });
-  if (!res.ok) throw new Error(`Saving failed (${res.status}).`);
+  if (res.status === 429) throw new Error("Too many short links from this address. Try again in a minute, or use Copy full link.");
+  if (!res.ok) throw new Error(`Could not create a short link (server error ${res.status}). Copy full link still works.`);
   const j = (await res.json()) as { id?: unknown };
-  if (typeof j.id !== "string" || !ROOM_ID_RE.test(j.id)) throw new Error("The server returned an invalid room id.");
+  if (typeof j.id !== "string" || !ROOM_ID_RE.test(j.id)) throw new Error("The server returned an invalid short link.");
   return j.id;
 }
 
