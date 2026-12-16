@@ -1,6 +1,6 @@
 "use client";
 import { memo } from "react";
-import { BaseEdge, getBezierPath, type EdgeProps } from "@xyflow/react";
+import { BaseEdge, getBezierPath, useViewportStore, type EdgeProps } from "@xyflow/react";
 import type { LatencyBand } from "@/engine/types";
 import { fmtMs, fmtRps } from "@/lib/format";
 import type { FlowEdge } from "@/lib/graph";
@@ -19,6 +19,12 @@ export function particleDuration(latencyMs: number, band: LatencyBand): number {
   return Math.min(band === "red" ? 6 : 4, Math.max(0.9, base));
 }
 
+/** Particles drawn across the whole canvas at most; SVG motion is not free. */
+export const PARTICLE_BUDGET = 240;
+/** Below these zoom levels particles and labels are too small to read, so they are skipped. */
+const MIN_PARTICLE_ZOOM = 0.45;
+const MIN_LABEL_ZOOM = 0.55;
+
 /** More traffic, more particles (log scale so 100 rps and 100k rps are both readable). */
 export function particleCount(rps: number): number {
   if (rps < 0.5) return 0;
@@ -27,12 +33,16 @@ export function particleCount(rps: number): number {
 
 function FlowEdgeViewImpl(props: EdgeProps<FlowEdge>) {
   const { id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, selected } = props;
-  const { result, reducedMotion } = useSim();
+  const { result, reducedMotion, particleScale } = useSim();
+  // Boolean selectors: edges re-render only when a zoom threshold is crossed, not on every pan.
+  const showParticles = useViewportStore((s) => s.transform[2] >= MIN_PARTICLE_ZOOM);
+  const showLabel = useViewportStore((s) => s.transform[2] >= MIN_LABEL_ZOOM);
   const m = result.edges[id];
   const [path, labelX, labelY] = getBezierPath({ sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition });
   const band: LatencyBand = m?.band ?? "idle";
   const color = BAND_COLOR[band];
-  const count = m ? particleCount(m.rps) : 0;
+  const wanted = m ? particleCount(m.rps) : 0;
+  const count = showParticles && wanted > 0 ? Math.max(1, Math.round(wanted * particleScale)) : 0;
   const dur = m ? particleDuration(m.latencyMs, band) : 2;
 
   return (
@@ -54,7 +64,7 @@ function FlowEdgeViewImpl(props: EdgeProps<FlowEdge>) {
             <animateMotion dur={`${dur}s`} begin={`${(-i * dur) / count}s`} repeatCount="indefinite" path={path} />
           </circle>
         ))}
-      {m && m.rps >= 0.5 && (
+      {m && m.rps >= 0.5 && (showLabel || selected) && (
         <g transform={`translate(${labelX}, ${labelY - 9})`} className="flow-label">
           <text textAnchor="middle">
             {fmtRps(m.rps)} rps{selected ? `, ${fmtMs(m.latencyMs)}` : ""}

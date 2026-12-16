@@ -1,8 +1,8 @@
 "use client";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { auditGraph, type Severity } from "@/engine/audit";
+import { useEffect, useRef, useState } from "react";
+import type { AuditReport, Severity } from "@/engine/audit";
 import { validateOps, type GraphFix, type PatchOp } from "@/engine/patch";
-import type { SimGraph, SimResult } from "@/engine/types";
+import type { SimGraph } from "@/engine/types";
 import type { CritiqueResponse } from "@/server/critic";
 
 const SEVERITY_LABEL: Record<Severity, string> = { critical: "Critical", warning: "Warning", info: "Suggestion" };
@@ -12,7 +12,8 @@ interface Props {
   onClose: () => void;
   graph: SimGraph;
   graphKey: string;
-  result: SimResult;
+  /** Computed by the workbench (throttled while the simulation ticks). */
+  audit: AuditReport | null;
   onApply: (ops: PatchOp[]) => void;
   onFocus: (ids: string[]) => void;
 }
@@ -65,8 +66,7 @@ function FindingCard({
   );
 }
 
-export function AnalyzeDrawer({ open, onClose, graph, graphKey, result, onApply, onFocus }: Props) {
-  const audit = useMemo(() => (open ? auditGraph(graph, result) : null), [open, graph, result]);
+export function AnalyzeDrawer({ open, onClose, graph, graphKey, audit, onApply, onFocus }: Props) {
   const [ai, setAi] = useState<{ review: CritiqueResponse; key: string } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);

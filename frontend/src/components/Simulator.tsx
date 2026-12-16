@@ -16,7 +16,9 @@ import {
 } from "@xyflow/react";
 import { SPECS } from "@/engine/catalog";
 import { applyPatch, type PatchOp } from "@/engine/patch";
+import { auditGraph } from "@/engine/audit";
 import { presetById } from "@/engine/presets";
+import { useThrottledValue } from "@/lib/hooks";
 import { decodeGraph } from "@/engine/share";
 import { emptyState, simulate, stepState } from "@/engine/simulate";
 import type { NodeKind, SimGraph, SimState } from "@/engine/types";
@@ -36,7 +38,7 @@ import { loadRoom, roomsEnabled } from "@/lib/rooms";
 import { fromSimGraph, newId, structuralKey, toSimGraph, type ArchData, type ArchNode, type FlowEdge } from "@/lib/graph";
 import { AnalyzeDrawer } from "./AnalyzeDrawer";
 import { ArchNodeView, STATUS_COLOR } from "./ArchNodeView";
-import { FlowEdgeView } from "./FlowEdgeView";
+import { FlowEdgeView, PARTICLE_BUDGET, particleCount } from "./FlowEdgeView";
 import { ChaosControls } from "./ChaosControls";
 import { CostBreakdown } from "./CostBreakdown";
 import { DesignsPanel, type CurrentDesign } from "./DesignsPanel";
@@ -401,7 +403,16 @@ function Workbench() {
   const selected = nodes.find((n) => n.selected) ?? null;
   const preset = current.kind === "preset" ? presetById(current.presetId) : undefined;
   const savedDesign = current.kind === "saved" ? designs.find((d) => d.id === current.id) : undefined;
-  const ctx = useMemo(() => ({ result, reducedMotion }), [result, reducedMotion]);
+  // The audit re-simulates the graph many times (chaos probes): run it at once after an edit,
+  // but at most every 1.5 s while queues and autoscalers tick.
+  const auditResult = useThrottledValue(result, key, 1500);
+  const audit = useMemo(() => (reviewOpen ? auditGraph(graph, auditResult) : null), [reviewOpen, graph, auditResult]);
+
+  const particleScale = useMemo(() => {
+    const wanted = Object.values(result.edges).reduce((a, e) => a + particleCount(e.rps), 0);
+    return wanted > PARTICLE_BUDGET ? PARTICLE_BUDGET / wanted : 1;
+  }, [result]);
+  const ctx = useMemo(() => ({ result, reducedMotion, particleScale }), [result, reducedMotion, particleScale]);
 
   return (
     <SimContext.Provider value={ctx}>
@@ -492,6 +503,7 @@ function Workbench() {
             minZoom={0.2}
             proOptions={{ hideAttribution: true }}
             deleteKeyCode={["Backspace", "Delete"]}
+            onlyRenderVisibleElements={nodes.length > 40}
           >
             <Background id="minor" variant={BackgroundVariant.Lines} gap={24} color="var(--grid-minor)" />
             <Background id="major" variant={BackgroundVariant.Lines} gap={120} color="var(--grid-major)" />
@@ -549,7 +561,7 @@ function Workbench() {
           onClose={() => setReviewOpen(false)}
           graph={graph}
           graphKey={key}
-          result={result}
+          audit={audit}
           onApply={applyOps}
           onFocus={focusNodes}
         />
