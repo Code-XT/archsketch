@@ -1158,3 +1158,46 @@ body {
   font-size: 0.8125rem;
   max-width: min(90%, 560px);
 }
+
+/* ---------- Toasts (connection feedback, undo) ---------- */
+.toast {
+  position: absolute;
+  left: 50%;
+  bottom: 1rem;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  max-width: min(36rem, calc(100% - 2rem));
+  padding: 0.55rem 0.6rem 0.55rem 0.9rem;
+  border-radius: 8px;
+  border: 1px solid var(--color-rule-strong);
+  background: var(--color-plate-raised);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  font-size: 0.8125rem;
+  animation: toast-in 160ms ease-out;
+}
+.toast--error {
+  border-color: color-mix(in oklab, var(--color-bad) 60%, transparent);
+}
+.toast--error p::before {
+  content: "";
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-right: 0.5rem;
+  border-radius: 50%;
+  background: var(--color-bad);
+}
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 6px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .toast {
+    animation: none;
+  }
+}

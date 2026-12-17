@@ -4,6 +4,7 @@ import {
   addEdge,
   Background,
   BackgroundVariant,
+  ControlButton,
   Controls,
   MiniMap,
   ReactFlow,
@@ -13,6 +14,7 @@ import {
   useReactFlow,
   type Connection,
   type IsValidConnection,
+  type OnConnectEnd,
 } from "@xyflow/react";
 import { SPECS } from "@/engine/catalog";
 import { applyPatch, type PatchOp } from "@/engine/patch";
@@ -21,7 +23,7 @@ import { presetById } from "@/engine/presets";
 import { useThrottledValue } from "@/lib/hooks";
 import { decodeGraph } from "@/engine/share";
 import { emptyState, simulate, stepState } from "@/engine/simulate";
-import type { NodeKind, SimGraph, SimState } from "@/engine/types";
+import type { NodeKind, SimGraph, SimNode, SimState } from "@/engine/types";
 import {
   cleanName,
   createDesign,
@@ -35,6 +37,8 @@ import {
   type SavedDesign,
 } from "@/lib/designs";
 import { loadRoom, roomsEnabled } from "@/lib/rooms";
+import { autoConnection, connectionProblem } from "@/lib/connect";
+import { COL_GAP, ROW_GAP, tidyLayout } from "@/lib/layout";
 import { fromSimGraph, newId, structuralKey, toSimGraph, type ArchData, type ArchNode, type FlowEdge } from "@/lib/graph";
 import { AnalyzeDrawer } from "./AnalyzeDrawer";
 import { ArchNodeView, STATUS_COLOR } from "./ArchNodeView";
@@ -48,6 +52,12 @@ import { DRAG_MIME, Palette } from "./Palette";
 import { ShareMenu } from "./ShareMenu";
 import { SimContext } from "./SimContext";
 import { SummaryBar } from "./SummaryBar";
+
+interface Toast {
+  text: string;
+  tone?: "error";
+  action?: { label: string; run: () => void };
+}
 
 const nodeTypes = { arch: ArchNodeView };
 const edgeTypes = { flow: FlowEdgeView };
@@ -101,6 +111,12 @@ function Workbench() {
   const [simSeconds, setSimSeconds] = useState(0);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [toast, setToast] = useState<Toast | null>(null);
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), toast.action ? 6000 : 4500);
+    return () => window.clearTimeout(t);
+  }, [toast]);
   const reducedMotion = usePrefersReducedMotion();
   const { screenToFlowPosition, fitView, getViewport } = useReactFlow();
   const wrapper = useRef<HTMLDivElement>(null);
@@ -321,7 +337,24 @@ function Workbench() {
 
   const addNode = useCallback(
     (kind: NodeKind, position?: { x: number; y: number }) => {
+      const id = newId(kind);
+      const spec = SPECS[kind];
+      // Wire it to the selected component when the direction is obvious (Redis after a service, an LB before it).
+      const { nodes: ns0, edges: es0 } = live2.current;
+      const sim = toSimGraph(ns0, es0);
+      const sel = ns0.find((n) => n.selected);
+      const selSim = sel ? sim.nodes.find((n) => n.id === sel.id)! : null;
+      const fresh = { id, kind, label: spec.title, config: { ...spec.defaults } } as SimNode;
+      let dir = autoConnection(selSim, kind);
+      if (dir && selSim) {
+        const [a, b] = dir === "after" ? [selSim, fresh] : [fresh, selSim];
+        if (connectionProblem(a, b, sim.edges)) dir = null;
+      }
       let pos = position;
+      if (!pos && dir && sel) {
+        const siblings = dir === "after" ? es0.filter((e) => e.source === sel.id).length : es0.filter((e) => e.target === sel.id).length;
+        pos = { x: sel.position.x + (dir === "after" ? COL_GAP : -COL_GAP), y: sel.position.y + siblings * ROW_GAP };
+      }
       if (!pos) {
         const rect = wrapper.current?.getBoundingClientRect();
         const vp = getViewport();
@@ -329,14 +362,22 @@ function Workbench() {
         const cy = rect ? rect.height / 2 : 300;
         pos = { x: (cx - vp.x) / vp.zoom - 80 + Math.random() * 40, y: (cy - vp.y) / vp.zoom - 40 + Math.random() * 40 };
       }
-      const id = newId(kind);
-      const spec = SPECS[kind];
       setNodes((ns) => [
         ...ns.map((n) => ({ ...n, selected: false })),
         { id, type: "arch", position: pos!, selected: true, data: { kind, label: spec.title, config: { ...spec.defaults } } },
       ]);
+      if (dir && sel) {
+        const [source, target] = dir === "after" ? [sel.id, id] : [id, sel.id];
+        const edgeId = `e-${source}-${target}`;
+        setEdges((es) => [...es, { id: edgeId, source, target, type: "flow" }]);
+        const [from, to] = dir === "after" ? [sel.data.label, spec.title] : [spec.title, sel.data.label];
+        setToast({
+          text: `Connected ${from} → ${to}.`,
+          action: { label: "Undo", run: () => setEdges((es) => es.filter((e) => e.id !== edgeId)) },
+        });
+      }
     },
-    [setNodes, getViewport],
+    [setNodes, setEdges, getViewport],
   );
 
   const onConnect = useCallback(
@@ -345,15 +386,45 @@ function Workbench() {
     [setEdges],
   );
 
+  const problemFor = useCallback((source: string, target: string) => {
+    const sim = toSimGraph(live2.current.nodes, live2.current.edges);
+    const a = sim.nodes.find((n) => n.id === source);
+    const b = sim.nodes.find((n) => n.id === target);
+    return a && b ? connectionProblem(a, b, sim.edges) : "Connect two components.";
+  }, []);
+
   const isValidConnection: IsValidConnection<FlowEdge> = useCallback(
-    (c) => {
-      if (c.source === c.target) return false;
-      const target = nodes.find((n) => n.id === c.target);
-      if (!target || target.data.kind === "client") return false;
-      return !edges.some((e) => e.source === c.source && e.target === c.target);
-    },
-    [nodes, edges],
+    (c) => problemFor(c.source, c.target) === null,
+    [problemFor],
   );
+
+  // A refused connection says why, instead of silently snapping back.
+  const onConnectEnd: OnConnectEnd = useCallback(
+    (e, state) => {
+      if (state.isValid === true || !state.fromNode || !state.fromHandle) return;
+      // Some components have no input handle (Client Traffic), so look for the node under the pointer too.
+      const pt = "changedTouches" in e ? e.changedTouches[0] : e;
+      const under = document.elementFromPoint(pt.clientX, pt.clientY)?.closest<HTMLElement>(".react-flow__node")?.dataset.id;
+      const other = state.toNode?.id ?? under;
+      if (!other || other === state.fromNode.id) return;
+      const [s, t] = state.fromHandle.type === "source" ? [state.fromNode.id, other] : [other, state.fromNode.id];
+      const problem = problemFor(s, t);
+      if (problem) setToast({ text: problem, tone: "error" });
+    },
+    [problemFor],
+  );
+
+  const tidy = useCallback(() => {
+    const { nodes: ns, edges: es } = live2.current;
+    const before = Object.fromEntries(ns.map((n) => [n.id, n.position]));
+    const pos = tidyLayout(toSimGraph(ns, es));
+    setNodes((list) => list.map((n) => (pos[n.id] ? { ...n, position: pos[n.id] } : n)));
+    window.setTimeout(() => fitView({ padding: 0.2, duration: 400 }), 30);
+    setToast({
+      text: "Laid out left to right, following the requests.",
+      action: { label: "Undo", run: () => setNodes((list) => list.map((n) => (before[n.id] ? { ...n, position: before[n.id] } : n))) },
+    });
+  }, [setNodes, fitView]);
 
   const onDrop = useCallback(
     (e: React.DragEvent) => {
@@ -496,6 +567,7 @@ function Workbench() {
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
             isValidConnection={isValidConnection}
+            onConnectEnd={onConnectEnd}
             defaultEdgeOptions={{ type: "flow" }}
             forceColorMode="dark"
             fitView
@@ -507,7 +579,16 @@ function Workbench() {
           >
             <Background id="minor" variant={BackgroundVariant.Lines} gap={24} color="var(--grid-minor)" />
             <Background id="major" variant={BackgroundVariant.Lines} gap={120} color="var(--grid-major)" />
-            <Controls showInteractive={false} />
+            <Controls showInteractive={false}>
+              <ControlButton onClick={tidy} title="Tidy layout" aria-label="Tidy layout">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                  <rect x="3" y="4" width="5" height="5" rx="1" />
+                  <rect x="16" y="4" width="5" height="5" rx="1" />
+                  <rect x="16" y="15" width="5" height="5" rx="1" />
+                  <path d="M8 6.5h8M12 6.5v11h4" />
+                </svg>
+              </ControlButton>
+            </Controls>
             <MiniMap
               pannable
               zoomable
@@ -515,6 +596,23 @@ function Workbench() {
               maskColor="rgba(13, 24, 38, 0.75)"
             />
           </ReactFlow>
+          {toast && (
+            <div className={`toast ${toast.tone === "error" ? "toast--error" : ""}`} role="status">
+              <p>{toast.text}</p>
+              {toast.action && (
+                <button
+                  type="button"
+                  className="btn btn--sm btn--ghost"
+                  onClick={() => {
+                    toast.action!.run();
+                    setToast(null);
+                  }}
+                >
+                  {toast.action.label}
+                </button>
+              )}
+            </div>
+          )}
           {notice && (
             <div className="canvas__notice" role="alert">
               <p>{notice}</p>
