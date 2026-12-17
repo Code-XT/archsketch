@@ -14,15 +14,19 @@ ArchSketch is a system design simulator, capacity planner and architecture criti
   - *Event-Driven Payments & Webhooks*: API gateway, Kafka, idempotent workers, a ledger DB and a dead-letter queue.
   - *Checkout with Service Fan-out*: a checkout API calls inventory, orders, fraud scoring and a payment provider in parallel. Inventory lives in a sharded NoSQL store with a few hot products. In a flash sale the provider's quota and the hot shard fail first.
   - *Global Chat*: WebSocket gateways in two regions behind a global traffic manager, Redis pub/sub between gateway instances, autoscaled workers storing and indexing messages, and a separate history-and-search endpoint.
-- **Keep as many designs as you like.** The sidebar lists the presets and, separately, *My designs*. *New design* starts a blank one. Any preset you change, or a design opened from a share link, can be kept with *Save as my design*. Your own designs save automatically in the browser (localStorage), reopen where you left off, and can be renamed, duplicated or deleted.
+- **Keep as many designs as you like.** The *Designs* panel lists the presets and, separately, *My designs*. *New design* starts a blank one. Any preset you change, or a design opened from a share link, can be kept with *Save as my design*. Your own designs save automatically in the browser (localStorage), reopen where you left off, and can be renamed, duplicated or deleted.
 - **Build your own** from 16 components: clients (100 to 200k RPS, read/write mix), a global traffic manager (active-active or failover regions), CDN, API gateway with rate limiting, load balancer (round-robin or least-connections), app servers and microservices (count, size, autoscaling, how they call other services, timeouts and circuit breakers), WebSocket gateways, Kafka, worker pools (with autoscaling), Redis (hit rate, TTL, replicas), Postgres primary (with optional Multi-AZ standby), read replicas, a sharded NoSQL store (shards, copies, hot-key skew), a search cluster (nodes, shards, replicas), object storage, and third-party APIs (latency, error rate, quota, retries, price per call).
+- **Build quickly.** Select a component and add another: it is wired in the natural direction (a cache after a service, a load balancer in front of it) and placed beside it, with Undo. A connection that makes no sense (into Client Traffic, out of a database, a loop) is refused with the reason. *Tidy layout* in the canvas controls lays the design out left to right along the requests.
 - **Use real providers' limits.** A third-party API can be filled in from Stripe, Google Geocoding, SendGrid or Twilio SMS. Quotas and prices come from their public docs (checked December 2026, linked in the inspector); latency and error rates are typical estimates. Every value stays editable, because your account's limits may differ. Nothing calls the real APIs: the simulator runs thousands of virtual requests a second, which would hit real quotas, cost money and need your keys.
 - **Model several endpoints.** Each Client Traffic node is one traffic profile with its own rate, mix and payload; with more than one, the overview shows success and p99 for each.
 - **Watch traffic.** Particles flow along every connection. Green means under 50 ms downstream, amber 50–250 ms or a component near capacity, red over 250 ms or requests being dropped. Particle density follows RPS and speed follows latency.
 - **Break things.** Select a component and choose *Simulate outage*, or spike any client 5× (*Flash sale 5×* spikes all of them). Load balancers route around dead backends. Reads fall back from replicas to the primary. A dead cache stampedes the database. A queue soaks up a spike while its backlog grows and then drains over simulated time.
+- **Know where you stand.** The bar along the bottom says in one sentence what is happening ("Postgres is near its limit at 98%, so a small spike will push it over"), suggests the most useful next step with its predicted effect (Apply / Show), and shows the **headroom**: how many times today's traffic the design takes before success drops below 99% or p99 passes 1 s, and which component gives out. The overview charts success and p99 from 0.1× to 3× today's traffic, with the breaking point marked.
 - **See the bill.** A monthly cost estimate is split into compute, managed DB, cache, messaging, network and storage, with line items.
-- **Get a review.** *Review* grades the design with an offline audit. Each finding comes with a one-click **auto-fix** that mutates the graph, such as adding a cache, buffering writes through Kafka, enabling a standby or scaling a pool. The AI review is optional. With a Groq or Gemini key configured, *Run AI review* sends the topology and its simulated metrics to their free tier for deeper advice. Without a key the button is not shown, and everything else, including the audit and its auto-fixes, works the same.
+- **Get a review.** *Review* grades the design with an offline audit. Each finding comes with a one-click **auto-fix** that mutates the graph, such as adding a cache, buffering writes through Kafka, enabling a standby or scaling a pool, and a **preview** of what it would change (success, p99, monthly cost). Hovering a finding lights up the components it touches. The AI review is optional. With a Groq or Gemini key configured, *Run AI review* sends the topology and its simulated metrics to their free tier for deeper advice. Without a key the button is not shown, and everything else, including the audit and its auto-fixes, works the same.
 - **Share.** *Copy full link* compresses the whole design (topology, configs, chaos state and layout) into the URL, so nothing is uploaded. With the Go API deployed, *Copy short link* saves a snapshot on the server and gives a short `?room=` URL instead. Later edits don't change a snapshot; sharing again makes a new link.
+
+- **Use the space.** The rail on the left opens *Designs* or *Components*; the details panel on the right collapses too (`[` and `]` toggle them). On narrow screens both float over the canvas. The view refits when panels open or close.
 
 ![A 5× flash sale on the payments pipeline: the API stays at 100% success while Kafka builds a backlog](docs/flash-sale.png)
 
@@ -85,11 +89,17 @@ This is a teaching model, not a benchmark. Its numbers are internally consistent
 
 Fixes are declarative patch ops (`update` / `add` / `connect` / `disconnect`). The validator that guards them also guards LLM output: only known kinds, existing ids and clamped config values get through.
 
+## Performance
+
+One simulation pass takes 0.1–0.4 ms for the presets and about 5 ms for a 120-component design, so the canvas re-simulates on every edit and every 250 ms tick. The heavier work (headroom search, load curve, the review's chaos probes and fix previews: about a hundred simulations) runs in a Web Worker once edits pause. Particles have a global budget and disappear when zoomed far out, and large designs render only what is on screen. Measured in headless Chromium, the 120-component design holds 60 fps idle, under a flash sale, while dragging, and with the review open.
+
 ## Repository layout
 
 ```
 frontend/                Next.js 15 (App Router), React 19, @xyflow/react, Tailwind CSS 4
-  src/engine/            simulator, queueing maths, cost model, audit, patch ops, schema, share codec (+ tests)
+  src/engine/            simulator, queueing maths, cost model, audit, analysis (headroom, load curve,
+                         fix previews, insight), patch ops, schema, share codec (+ tests)
+  src/lib/               saved designs, connection rules, tidy layout, analysis Web Worker, panel state
   src/server/critic.ts   Groq → Gemini → offline review pipeline (+ tests)
   src/app/api/critique/  POST /api/critique, GET reports which providers are configured
   src/components/        canvas, node plates, particle edges, inspector, chaos, review drawer, share menu
