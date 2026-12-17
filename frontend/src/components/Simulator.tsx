@@ -51,7 +51,12 @@ import { Inspector } from "./Inspector";
 import { DRAG_MIME, Palette } from "./Palette";
 import { ShareMenu } from "./ShareMenu";
 import { SimContext } from "./SimContext";
-import { SummaryBar } from "./SummaryBar";
+import { InsightBar } from "./InsightBar";
+import { LoadCurve } from "./LoadCurve";
+import { insight as describeInsight } from "@/engine/analysis";
+import { useAnalysis } from "@/lib/useAnalysis";
+import { usePanels, type LeftPanel } from "@/lib/usePanels";
+import { validateOps } from "@/engine/patch";
 
 interface Toast {
   text: string;
@@ -60,6 +65,8 @@ interface Toast {
 }
 
 const nodeTypes = { arch: ArchNodeView };
+/** The minimap earns its corner only once a design is bigger than the screen. */
+const MINIMAP_FROM = 12;
 const edgeTypes = { flow: FlowEdgeView };
 /** One UI tick (250 ms) advances queue backlogs by this many simulated seconds. */
 export const SIM_SECONDS_PER_TICK = 5;
@@ -118,7 +125,20 @@ function Workbench() {
     return () => window.clearTimeout(t);
   }, [toast]);
   const reducedMotion = usePrefersReducedMotion();
-  const { screenToFlowPosition, fitView, getViewport } = useReactFlow();
+  const panels = usePanels();
+  const [showMap, setShowMap] = useState(true);
+  const [highlight, setHighlight] = useState<ReadonlySet<string>>(() => new Set());
+  const highlightIds = useCallback((ids: string[] | null) => setHighlight(new Set(ids ?? [])), []);
+  const [lastLeft, setLastLeft] = useState<Exclude<LeftPanel, null>>("components");
+  const toggleLeft = useCallback(
+    (which?: Exclude<LeftPanel, null>) => {
+      const target = which ?? lastLeft;
+      setLastLeft(target);
+      panels.setLeft(panels.left === target ? null : target);
+    },
+    [panels, lastLeft],
+  );
+  const { screenToFlowPosition, fitView, getViewport, setViewport, getNodesBounds, getNodes } = useReactFlow();
   const wrapper = useRef<HTMLDivElement>(null);
 
   // ---- Simulation ----------------------------------------------------------------
@@ -145,17 +165,22 @@ function Workbench() {
     return () => window.clearInterval(t);
   }, []);
 
-  // Refit once nodes have been measured on first paint.
-  useEffect(() => {
-    const t = window.setTimeout(() => fitView({ padding: 0.2 }), 50);
-    return () => window.clearTimeout(t);
-  }, [fitView]);
-
-  // The review drawer widens the side column: refit so nothing hides behind it.
-  useEffect(() => {
-    const t = window.setTimeout(() => fitView({ padding: 0.2, duration: 300 }), 260);
-    return () => window.clearTimeout(t);
-  }, [reviewOpen, fitView]);
+  // Fit the design once React Flow has measured every node (fitting earlier uses guessed sizes).
+  const fitSoon = useCallback(
+    (duration = 0) => {
+      let frames = 0;
+      const go = () => {
+        if (getNodes().some((n) => !n.measured?.width) && frames++ < 30) {
+          requestAnimationFrame(go);
+          return;
+        }
+        fitView({ padding: 0.2, duration, maxZoom: 1.25 });
+      };
+      requestAnimationFrame(() => requestAnimationFrame(go));
+    },
+    [getNodes, fitView],
+  );
+  useEffect(() => fitSoon(), [fitSoon]);
 
   // ---- Graph editing ---------------------------------------------------------------
   const loadGraph = useCallback(
@@ -165,9 +190,9 @@ function Workbench() {
       setEdges(rf.edges);
       setSimState(emptyState());
       setSimSeconds(0);
-      window.setTimeout(() => fitView({ padding: 0.2, duration: 400 }), 50);
+      fitSoon(300);
     },
-    [setNodes, setEdges, fitView],
+    [setNodes, setEdges, fitSoon],
   );
 
   // ---- Designs: presets, saved designs, shared links -----------------------------
@@ -483,11 +508,79 @@ function Workbench() {
     const wanted = Object.values(result.edges).reduce((a, e) => a + particleCount(e.rps), 0);
     return wanted > PARTICLE_BUDGET ? PARTICLE_BUDGET / wanted : 1;
   }, [result]);
-  const ctx = useMemo(() => ({ result, reducedMotion, particleScale }), [result, reducedMotion, particleScale]);
+  const ctx = useMemo(
+    () => ({ result, reducedMotion, particleScale, highlight }),
+    [result, reducedMotion, particleScale, highlight],
+  );
+
+  // Headroom, load curve, steady-state review and fix previews: computed in a worker.
+  const { analysis, stale } = useAnalysis(graph);
+  const insightNow = useMemo(
+    () => describeInsight(graph, result, analysis?.headroom ?? null, analysis?.audit ?? null, analysis?.previews ?? {}),
+    [graph, result, analysis],
+  );
+  // A fix computed for an earlier version of the design is re-checked before it is applied.
+  const applyFix = useCallback(
+    (ops: PatchOp[]) => {
+      const valid = validateOps(graph, ops);
+      if (valid) applyOps(valid);
+      else setToast({ text: "The design changed since that suggestion. It will update in a moment.", tone: "error" });
+      setHighlight(new Set());
+    },
+    [graph, applyOps],
+  );
+
+  // When panels open or close (or the window resizes) the canvas changes size. If the whole
+  // design was in view, refit it; otherwise keep whatever was at the centre at the centre.
+  useEffect(() => {
+    const el = wrapper.current;
+    if (!el) return;
+    let last = { w: el.clientWidth, h: el.clientHeight };
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w === last.w && h === last.h) return;
+      const vp = getViewport();
+      const ns = live2.current.nodes;
+      const b = ns.length ? getNodesBounds(ns) : null;
+      const inView =
+        b &&
+        b.x * vp.zoom + vp.x >= -1 &&
+        b.y * vp.zoom + vp.y >= -1 &&
+        (b.x + b.width) * vp.zoom + vp.x <= last.w + 1 &&
+        (b.y + b.height) * vp.zoom + vp.y <= last.h + 1;
+      if (inView || !b) fitView({ padding: 0.2, duration: 200, maxZoom: 1.25 });
+      else setViewport({ x: vp.x + (w - last.w) / 2, y: vp.y + (h - last.h) / 2, zoom: vp.zoom });
+      last = { w, h };
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [getViewport, setViewport, getNodesBounds, fitView]);
+
+  // [ and ] toggle the side panels (not while typing).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (e.metaKey || e.ctrlKey || e.altKey || t?.closest("input, textarea, select, [contenteditable]")) return;
+      if (e.key === "Escape" && panels.narrow && (panels.left || panels.right)) {
+        panels.setLeft(null);
+        panels.setRight(false);
+        return;
+      }
+      if (e.key === "[") toggleLeft();
+      else if (e.key === "]") panels.setRight(!panels.right);
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleLeft, panels]);
 
   return (
     <SimContext.Provider value={ctx}>
-      <div className="app-shell">
+      <div
+        className={`app-shell ${panels.left ? "has-left" : ""} ${panels.right ? "has-right" : ""} ${panels.narrow ? "is-narrow" : ""}`}
+      >
         <header className="topbar">
           <div className="brand">
             <span className="brand__mark" aria-hidden="true" />
@@ -523,6 +616,19 @@ function Workbench() {
           </div>
           <div className="topbar__actions">
             <ShareMenu getGraph={getGraph} />
+            <button
+              type="button"
+              className="btn btn--ghost btn--icon"
+              aria-pressed={panels.right}
+              aria-label={panels.right ? "Hide details panel" : "Show details panel"}
+              title="Details panel ( ] )"
+              onClick={() => panels.setRight(!panels.right)}
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <path d="M15 4v16" />
+              </svg>
+            </button>
             {anyDown && (
               <button type="button" className="btn btn--ghost" onClick={restoreAll}>
                 Restore all
@@ -543,19 +649,66 @@ function Workbench() {
           </div>
         </header>
 
-        <aside className="panel palette" aria-label="Designs and components">
-          <DesignsPanel
-            current={current}
-            designs={designs}
-            hydrated={hydrated}
-            onOpenPreset={openPreset}
-            onOpenSaved={openSaved}
-            onNew={newDesign}
-            onDuplicate={duplicateDesign}
-            onDelete={deleteDesign}
-          />
-          <Palette onAdd={addNode} />
-        </aside>
+        <nav className="rail" aria-label="Panels">
+          <button
+            type="button"
+            className="rail__btn"
+            aria-pressed={panels.left === "designs"}
+            title="Designs ( [ )"
+            onClick={() => toggleLeft("designs")}
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+              <rect x="4" y="3" width="13" height="16" rx="1.5" />
+              <path d="M8 7h5M8 10.5h5M8 14h3M20 7v14H8" />
+            </svg>
+            <span>Designs</span>
+          </button>
+          <button
+            type="button"
+            className="rail__btn"
+            aria-pressed={panels.left === "components"}
+            title="Components ( [ )"
+            onClick={() => toggleLeft("components")}
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+              <rect x="3" y="3" width="7.5" height="7.5" rx="1.5" />
+              <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" />
+              <rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5" />
+              <path d="M17.25 14v6.5M14 17.25h6.5" />
+            </svg>
+            <span>Add</span>
+          </button>
+        </nav>
+
+        {panels.left && (
+          <aside className="panel leftpanel" aria-label={panels.left === "designs" ? "Designs" : "Components"}>
+            {panels.left === "designs" ? (
+              <DesignsPanel
+                current={current}
+                designs={designs}
+                hydrated={hydrated}
+                onOpenPreset={(id) => {
+                  openPreset(id);
+                  if (panels.narrow) panels.setLeft(null);
+                }}
+                onOpenSaved={(id) => {
+                  openSaved(id);
+                  if (panels.narrow) panels.setLeft(null);
+                }}
+                onNew={newDesign}
+                onDuplicate={duplicateDesign}
+                onDelete={deleteDesign}
+              />
+            ) : (
+              <Palette
+                onAdd={(k) => {
+                  addNode(k);
+                  if (panels.narrow) panels.setLeft(null);
+                }}
+              />
+            )}
+          </aside>
+        )}
 
         <main className="canvas" ref={wrapper} onDrop={onDrop} onDragOver={(e) => e.preventDefault()}>
           <ReactFlow<ArchNode, FlowEdge>
@@ -568,6 +721,7 @@ function Workbench() {
             onConnect={onConnect}
             isValidConnection={isValidConnection}
             onConnectEnd={onConnectEnd}
+            onNodeDoubleClick={() => panels.setRight(true)}
             defaultEdgeOptions={{ type: "flow" }}
             forceColorMode="dark"
             fitView
@@ -588,13 +742,29 @@ function Workbench() {
                   <path d="M8 6.5h8M12 6.5v11h4" />
                 </svg>
               </ControlButton>
+              {nodes.length >= MINIMAP_FROM && !panels.narrow && (
+                <ControlButton
+                  onClick={() => setShowMap((v) => !v)}
+                  title={showMap ? "Hide overview map" : "Show overview map"}
+                  aria-label={showMap ? "Hide overview map" : "Show overview map"}
+                  aria-pressed={showMap}
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                    <path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2z" />
+                    <path d="M9 4v14M15 6v14" />
+                  </svg>
+                </ControlButton>
+              )}
             </Controls>
-            <MiniMap
-              pannable
-              zoomable
-              nodeColor={(n) => STATUS_COLOR[result.nodes[n.id]?.status ?? "idle"]}
-              maskColor="rgba(13, 24, 38, 0.75)"
-            />
+            {showMap && nodes.length >= MINIMAP_FROM && !panels.narrow && (
+              <MiniMap
+                style={{ width: 168, height: 112 }}
+                pannable
+                zoomable
+                nodeColor={(n) => STATUS_COLOR[result.nodes[n.id]?.status ?? "idle"]}
+                maskColor="rgba(8, 20, 40, 0.72)"
+              />
+            )}
           </ReactFlow>
           {toast && (
             <div className={`toast ${toast.tone === "error" ? "toast--error" : ""}`} role="status">
@@ -628,7 +798,8 @@ function Workbench() {
           )}
         </main>
 
-        <aside className="panel sidepanel" aria-label="Inspector">
+        {panels.right && (
+        <aside className="panel sidepanel" aria-label="Details">
           {selected ? (
             <Inspector node={selected} metrics={result.nodes[selected.id]} onChange={updateNode} onDelete={deleteNode}>
               <ChaosControls node={selected} onChange={updateNode} />
@@ -643,8 +814,11 @@ function Workbench() {
                     ? "Your design. Changes save automatically in this browser."
                     : "Opened from a share link. Save it as your own design to keep a copy."}
               </p>
+              {analysis && analysis.curve.length > 0 && result.summary.offeredRps > 0 && (
+                <LoadCurve curve={analysis.curve} breaksAt={analysis.headroom.breaksAt} stale={stale} />
+              )}
               <p className="overview__tip">
-                Select any component to tune it. Edges show live traffic: green under 50 ms, amber up to 250 ms, red when slow or
+                Select a component to tune it. Edges show live traffic: green under 50 ms, amber up to 250 ms, red when slow or
                 dropping requests.
               </p>
               {simSeconds > 0 && <p className="overview__clock">Simulated time: {Math.round(simSeconds)} s</p>}
@@ -653,6 +827,7 @@ function Workbench() {
             </div>
           )}
         </aside>
+        )}
 
         <AnalyzeDrawer
           open={reviewOpen}
@@ -660,11 +835,22 @@ function Workbench() {
           graph={graph}
           graphKey={key}
           audit={audit}
+          previews={analysis?.previews ?? {}}
           onApply={applyOps}
           onFocus={focusNodes}
+          onHighlight={highlightIds}
         />
 
-        <SummaryBar result={result} labelOf={labelOf} onSelect={selectNode} />
+        <InsightBar
+          result={result}
+          insight={insightNow}
+          room={analysis?.headroom ?? null}
+          stale={stale}
+          labelOf={labelOf}
+          onApply={applyFix}
+          onShow={focusNodes}
+          onHighlight={highlightIds}
+        />
       </div>
     </SimContext.Provider>
   );

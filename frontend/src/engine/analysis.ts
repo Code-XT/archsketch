@@ -9,7 +9,7 @@
  */
 import type { AuditReport, Finding, Severity } from "./audit";
 import { applyPatch, type GraphFix } from "./patch";
-import { simulate } from "./simulate";
+import { LATENCY_AMBER_MS, simulate } from "./simulate";
 import type { SimGraph, SimResult } from "./types";
 
 /** A design "breaks" when fewer than this share of requests succeed... */
@@ -199,6 +199,12 @@ export function insight(
     room && room.breaksAt !== null
       ? `holds up to ${fmtMultiple(room.breaksAt)} today's traffic, then ${label(room.limitId)} gives out`
       : `holds more than ${MAX_MULTIPLIER}× today's traffic`;
+  if (s.p99Ms > LATENCY_AMBER_MS)
+    return {
+      tone: "warn",
+      headline: `Works at ${rps(s.offeredRps)} req/s, but the slowest 1% take ${Math.round(s.p99Ms)} ms. It ${holds}.`,
+      next,
+    };
   return { tone: down.length ? "warn" : "good", headline: `${down.length ? "Coping with an outage" : "Healthy"} at ${rps(s.offeredRps)} req/s and ${holds}.`, next };
 }
 
@@ -214,4 +220,22 @@ function pickNext(audit: AuditReport | null, previews: Record<string, FixPreview
   const pool = helping.length ? helping : safe;
   pool.sort((a, b) => SEVERITY_RANK[b.f.severity] - SEVERITY_RANK[a.f.severity] || b.b - a.b);
   return { finding: pool[0].f, preview: pool[0].p };
+}
+
+export interface DesignAnalysis {
+  headroom: Headroom;
+  curve: CurvePoint[];
+  /** Steady-state review, used for the recommended next step. */
+  audit: AuditReport;
+  /** Preview per finding id, for every finding with a fix. */
+  previews: Record<string, FixPreview>;
+}
+
+/** Everything derived from the graph alone: run off the main thread, it is ~100 simulations. */
+export function analyzeDesign(graph: SimGraph, auditFn: (g: SimGraph, r: SimResult) => AuditReport): DesignAnalysis {
+  const steady = simulate(graph);
+  const audit = auditFn(graph, steady);
+  const previews: Record<string, FixPreview> = {};
+  for (const f of audit.findings) if (f.fix) previews[f.id] = previewFix(graph, f.fix, steady);
+  return { headroom: headroom(graph), curve: loadCurve(graph), audit, previews };
 }

@@ -7,6 +7,8 @@ export interface SimContextValue {
   reducedMotion: boolean;
   /** Share of each edge's particles to draw (1 = all), so large graphs stay smooth. */
   particleScale: number;
+  /** Components to light up (hovering a review fix or the next step). */
+  highlight: ReadonlySet<string>;
 }
 
 export const SimContext = createContext<SimContextValue | null>(null);

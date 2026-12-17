@@ -82,6 +82,15 @@ describe("fix previews and insight", () => {
     expect(i.next!.preview.successAfter).toBeGreaterThan(i.next!.preview.successBefore);
   });
 
+  it("warns about a slow tail even when nothing fails", () => {
+    const g = preset("chat");
+    const r = simulate(g);
+    expect(r.summary.successRate).toBeGreaterThan(0.99);
+    const i = insight(g, r, headroom(g), null, {});
+    expect(i.tone).toBe("warn");
+    expect(i.headline).toMatch(/^Works at 26k req\/s, but the slowest 1% take \d+ ms\. It holds up to/);
+  });
+
   it("guides an empty or unconnected canvas", () => {
     const empty: SimGraph = { nodes: [], edges: [] };
     expect(insight(empty, simulate(empty), null, null, {}).tone).toBe("empty");

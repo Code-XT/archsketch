@@ -69,7 +69,7 @@ function pool(c: Record<string, never>): string {
 }
 
 function ArchNodeViewImpl({ id, data, selected }: NodeProps<ArchNode>) {
-  const { result } = useSim();
+  const { result, highlight } = useSim();
   const m = result.nodes[id];
   const spec = SPECS[data.kind];
   const status: NodeStatus = m?.status ?? "idle";
@@ -78,7 +78,7 @@ function ArchNodeViewImpl({ id, data, selected }: NodeProps<ArchNode>) {
 
   return (
     <div
-      className={`arch-node ${selected ? "is-selected" : ""} ${data.down ? "is-down" : ""}`}
+      className={`arch-node ${selected ? "is-selected" : ""} ${data.down ? "is-down" : ""} ${highlight.has(id) ? "is-highlighted" : ""}`}
       style={{ ["--status" as string]: color }}
       aria-label={`${data.label}: ${STATUS_TEXT[status]}`}
     >
