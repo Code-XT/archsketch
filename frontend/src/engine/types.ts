@@ -186,6 +186,8 @@ export interface SimNodeOf<K extends NodeKind> {
   down?: boolean;
   /** Chaos (clients only): 5x flash-sale spike. */
   spike?: boolean;
+  /** Chaos: partial faults (degraded rather than dead). */
+  faults?: NodeFaults;
   /** Canvas position; ignored by the engine. */
   position?: XY;
 }
@@ -196,11 +198,69 @@ export interface SimEdge {
   id: string;
   source: string;
   target: string;
+  /** Chaos: network faults on this connection. */
+  faults?: EdgeFaults;
 }
 
 export interface SimGraph {
   nodes: SimNode[];
   edges: SimEdge[];
+  /** Chaos affecting the whole system. */
+  chaos?: GlobalChaos;
+  /** Service level objective the design is graded against in chaos runs. */
+  slo?: Slo;
+}
+
+/**
+ * Partial faults on a component. Each acts through the model, not as a label:
+ * capacity, service time, failure, routing or latency.
+ */
+export interface NodeFaults {
+  /** Infrastructure: share of instances / servers lost (crashed hosts, lost zone). 0–0.9 */
+  capacityLoss?: number;
+  /** Infrastructure: everything N× slower (CPU starved, noisy neighbour, slow disk). 1–20 */
+  slowdown?: number;
+  /** Application / dependency: share of requests that fail (bad deploy, brownout). 0–1 */
+  errorRate?: number;
+  /** Application: stop-the-world pauses (GC, fork) adding to the slowest requests, ms. 0–5000 */
+  pauseMs?: number;
+  /** Data: share of the cache hit rate lost (flush, cold restart, purge). 0–1 */
+  hitRateLoss?: number;
+  /** Data: replica too far behind to serve reads; reads go elsewhere. */
+  replicaLag?: boolean;
+  /** Data: writes rejected (disk full, read-only failover state). */
+  readOnly?: boolean;
+  /** Data: hot key; share of traffic piling onto one shard. 0–0.95 */
+  hotKey?: number;
+  /** Data: share of messages that fail processing every time (poison messages). 0–1 */
+  poisonRate?: number;
+  /** Dependency: share of the provider's quota taken away (rate limit tightened). 0–0.95 */
+  quotaCut?: number;
+  /** Application (clients): how many times clients retry a failed request. 0–5 */
+  retryStorm?: number;
+}
+
+export interface EdgeFaults {
+  /** Network partition: nothing gets through. */
+  cut?: boolean;
+  /** Added latency per call, ms. 0–5000 */
+  latencyMs?: number;
+  /** Packet loss: retransmits add latency and some calls fail. 0–0.5 */
+  lossRate?: number;
+}
+
+export interface GlobalChaos {
+  /** Multiplies every client's traffic (load tests). 0.1–20 */
+  trafficMultiplier?: number;
+  /** Autoscalers cannot add or remove instances (cloud control-plane outage). */
+  scalingFrozen?: boolean;
+}
+
+export interface Slo {
+  /** Share of requests that must succeed, e.g. 0.999. */
+  availability: number;
+  /** 99% of requests must be faster than this, ms. */
+  p99Ms: number;
 }
 
 /** Request classes flowing through the graph. */
@@ -262,6 +322,10 @@ export interface NodeMetrics {
   openCircuits?: string[];
   /** Fraction of this service's calls that time out. */
   timeoutRate?: number;
+  /** A partial fault is active on this component. */
+  faulted?: boolean;
+  /** Clients retrying failures: attempts sent per user request. */
+  retryAmplification?: number;
 }
 
 export interface EdgeMetrics {
@@ -271,6 +335,8 @@ export interface EdgeMetrics {
   band: LatencyBand;
   /** Edge crosses an async boundary (queue consumption / replication). */
   async: boolean;
+  /** A network fault is active on this connection. */
+  faulted?: boolean;
 }
 
 export interface CostLine {
