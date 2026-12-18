@@ -138,7 +138,7 @@ function Workbench() {
     },
     [panels, lastLeft],
   );
-  const { screenToFlowPosition, fitView, getViewport, setViewport, getNodesBounds, getNodes } = useReactFlow();
+  const { screenToFlowPosition, fitView, getViewport, setViewport, getNodes } = useReactFlow();
   const wrapper = useRef<HTMLDivElement>(null);
 
   // ---- Simulation ----------------------------------------------------------------
@@ -165,6 +165,8 @@ function Workbench() {
     return () => window.clearInterval(t);
   }, []);
 
+  /** True while the view is the app's own fit (no user pan or zoom since). */
+  const fittedRef = useRef(true);
   // Fit the design once React Flow has measured every node (fitting earlier uses guessed sizes).
   const fitSoon = useCallback(
     (duration = 0) => {
@@ -174,7 +176,8 @@ function Workbench() {
           requestAnimationFrame(go);
           return;
         }
-        fitView({ padding: 0.2, duration, maxZoom: 1.25 });
+        fittedRef.current = true;
+        fitView({ padding: "8%", duration, maxZoom: 1.25 });
       };
       requestAnimationFrame(() => requestAnimationFrame(go));
     },
@@ -444,12 +447,12 @@ function Workbench() {
     const before = Object.fromEntries(ns.map((n) => [n.id, n.position]));
     const pos = tidyLayout(toSimGraph(ns, es));
     setNodes((list) => list.map((n) => (pos[n.id] ? { ...n, position: pos[n.id] } : n)));
-    window.setTimeout(() => fitView({ padding: 0.2, duration: 400 }), 30);
+    fitSoon(400);
     setToast({
       text: "Laid out left to right, following the requests.",
       action: { label: "Undo", run: () => setNodes((list) => list.map((n) => (before[n.id] ? { ...n, position: before[n.id] } : n))) },
     });
-  }, [setNodes, fitView]);
+  }, [setNodes, fitSoon]);
 
   const onDrop = useCallback(
     (e: React.DragEvent) => {
@@ -491,7 +494,8 @@ function Workbench() {
   const focusNodes = useCallback(
     (ids: string[]) => {
       setNodes((ns) => ns.map((n) => ({ ...n, selected: ids.includes(n.id) })));
-      window.setTimeout(() => fitView({ nodes: ids.map((id) => ({ id })), padding: 0.6, duration: 400, maxZoom: 1.2 }), 30);
+      fittedRef.current = false;
+      window.setTimeout(() => fitView({ nodes: ids.map((id) => ({ id })), padding: "30%", duration: 400, maxZoom: 1.2 }), 30);
     },
     [setNodes, fitView],
   );
@@ -530,32 +534,33 @@ function Workbench() {
     [graph, applyOps],
   );
 
-  // When panels open or close (or the window resizes) the canvas changes size. If the whole
-  // design was in view, refit it; otherwise keep whatever was at the centre at the centre.
+  // When panels open or close (or the window resizes) the canvas changes size. If the view
+  // is still the app's own fit, refit; once the user has panned or zoomed, keep their centre.
   useEffect(() => {
     const el = wrapper.current;
     if (!el) return;
     let last = { w: el.clientWidth, h: el.clientHeight };
+    let timer = 0;
     const ro = new ResizeObserver(() => {
-      const w = el.clientWidth;
-      const h = el.clientHeight;
-      if (w === last.w && h === last.h) return;
-      const vp = getViewport();
-      const ns = live2.current.nodes;
-      const b = ns.length ? getNodesBounds(ns) : null;
-      const inView =
-        b &&
-        b.x * vp.zoom + vp.x >= -1 &&
-        b.y * vp.zoom + vp.y >= -1 &&
-        (b.x + b.width) * vp.zoom + vp.x <= last.w + 1 &&
-        (b.y + b.height) * vp.zoom + vp.y <= last.h + 1;
-      if (inView || !b) fitView({ padding: 0.2, duration: 200, maxZoom: 1.25 });
-      else setViewport({ x: vp.x + (w - last.w) / 2, y: vp.y + (h - last.h) / 2, zoom: vp.zoom });
-      last = { w, h };
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        const w = el.clientWidth;
+        const h = el.clientHeight;
+        if (w === last.w && h === last.h) return;
+        if (fittedRef.current) fitSoon(200);
+        else {
+          const vp = getViewport();
+          setViewport({ x: vp.x + (w - last.w) / 2, y: vp.y + (h - last.h) / 2, zoom: vp.zoom });
+        }
+        last = { w, h };
+      }, 60);
     });
     ro.observe(el);
-    return () => ro.disconnect();
-  }, [getViewport, setViewport, getNodesBounds, fitView]);
+    return () => {
+      ro.disconnect();
+      window.clearTimeout(timer);
+    };
+  }, [getViewport, setViewport, fitSoon]);
 
   // [ and ] toggle the side panels (not while typing).
   useEffect(() => {
@@ -722,10 +727,13 @@ function Workbench() {
             isValidConnection={isValidConnection}
             onConnectEnd={onConnectEnd}
             onNodeDoubleClick={() => panels.setRight(true)}
+            onMoveStart={(e) => {
+              if (e) fittedRef.current = false; // a user pan or zoom, not a programmatic fit
+            }}
             defaultEdgeOptions={{ type: "flow" }}
             forceColorMode="dark"
             fitView
-            fitViewOptions={{ padding: 0.2 }}
+            fitViewOptions={{ padding: "8%" }}
             minZoom={0.2}
             proOptions={{ hideAttribution: true }}
             deleteKeyCode={["Backspace", "Delete"]}
