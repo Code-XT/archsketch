@@ -602,7 +602,8 @@ function simulateOnce(graph: SimGraph, state: SimState, opts: RunOptions): SimRe
     let realtime: NodeMetrics["realtime"];
     let connKeep = 1;
     if (node.kind === "realtime") {
-      const limit = Math.max(0, node.config.instances) * connectionsPerInstance(node.config.tier);
+      const lostShare = node.faults?.capacityLoss ?? 0;
+      const limit = Math.max(0, node.config.instances) * (1 - lostShare) * connectionsPerInstance(node.config.tier);
       // Users who cannot hold a connection cannot send messages either.
       const connections = lambda * node.config.msgIntervalSec;
       connKeep = connections > limit ? limit / connections : 1;
