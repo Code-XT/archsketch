@@ -1,0 +1,14 @@
+# Never upload local secrets or build output
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+**/node_modules
+**/.next
+backend/data
+*.db
+QUESTIONS_FOR_USER.md
+NOTES*.md
+DISCUSSION*.md
