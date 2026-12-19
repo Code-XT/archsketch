@@ -105,3 +105,19 @@ describe("fix previews and insight", () => {
     expect(fmtMultiple(12.4)).toBe("12×");
   });
 });
+
+describe("insight with injected faults", () => {
+  it("names the fault instead of blaming load, and flags headroom as load-independent", () => {
+    const g = presetById("monolith")!.graph();
+    const app = g.nodes.find((n) => n.kind === "app")!;
+    app.faults = { errorRate: 0.3 };
+    const r = simulate(g);
+    const room = headroom(g);
+    expect(room.anyLoad).toBe(true);
+    const i = insight(g, r, room, null, {});
+    expect(i.tone).toBe("bad");
+    expect(i.headline).toContain("injected fault");
+    expect(i.headline).toContain("30% errors");
+    expect(i.headline).not.toContain("overloaded");
+  });
+});

@@ -32,19 +32,21 @@ function Cell({ label, value, tone, sub }: { label: string; value: string; tone?
 function HeadroomGauge({ room, stale, labelOf }: { room: Headroom | null; stale: boolean; labelOf: (id: string) => string }) {
   if (!room || room.todayRps <= 0) return null;
   const b = room.breaksAt;
-  const tone = b === null || b >= 2 ? "ok" : b >= 1.3 ? "warn" : "bad";
+  const tone = room.anyLoad ? "bad" : b === null || b >= 2 ? "ok" : b >= 1.3 ? "warn" : "bad";
   const scale = 3;
   const fill = b === null ? 1 : Math.min(b, scale) / scale;
   return (
     <div className={`headroom headroom--${tone} ${stale ? "is-stale" : ""}`}>
       <span className="tb-cell__label">Headroom</span>
-      <span className="headroom__value">{b === null ? "over 10×" : fmtMultiple(b)}</span>
+      <span className="headroom__value">{room.anyLoad ? "None" : b === null ? "over 10×" : fmtMultiple(b)}</span>
       <span className="headroom__track" aria-hidden="true">
-        <span className="headroom__fill" style={{ width: `${fill * 100}%` }} />
+        <span className="headroom__fill" style={{ width: `${room.anyLoad ? 0 : fill * 100}%` }} />
         <span className="headroom__today" style={{ left: `${100 / scale}%` }} />
       </span>
       <span className="tb-cell__sub">
-        {b === null
+        {room.anyLoad
+          ? "fails at any traffic level: an outage or fault, not load"
+          : b === null
           ? "of today's traffic before it breaks"
           : b < 1
             ? `over its limit: copes with ${fmtRps(b * room.todayRps)} req/s`

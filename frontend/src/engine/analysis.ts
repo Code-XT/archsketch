@@ -7,6 +7,7 @@
  * Everything here uses steady-state simulation (no queue backlog), so results
  * depend only on the graph and are cheap to cache by graph.
  */
+import { hasEdgeFaults, hasNodeFaults, shortFaults } from "./faults";
 import type { AuditReport, Finding, Severity } from "./audit";
 import { applyPatch, type GraphFix } from "./patch";
 import { LATENCY_AMBER_MS, simulate } from "./simulate";
@@ -38,6 +39,8 @@ export interface Headroom {
   limitId: string | null;
   /** Why it counts as broken there. */
   reason: "failures" | "latency" | null;
+  /** Fails even at a sliver of today's traffic: the cause is an outage or fault, not load. */
+  anyLoad?: boolean;
 }
 
 /**
@@ -55,7 +58,7 @@ export function headroom(graph: SimGraph): Headroom {
   if (broken(today)) {
     lo = 0.01;
     hi = 1;
-    if (broken(at(lo))) return describe(graph, lo, todayRps);
+    if (broken(at(lo))) return { ...describe(graph, lo, todayRps), anyLoad: true };
   } else {
     if (!broken(at(MAX_MULTIPLIER))) return { breaksAt: null, todayRps, limitId: null, reason: null };
     lo = 1;
@@ -171,11 +174,20 @@ export function insight(
   const bn = s.bottleneckId ? result.nodes[s.bottleneckId] : undefined;
   const failing = 1 - s.successRate;
   if (failing > 1 - BREAK_SUCCESS) {
+    // Name injected faults before blaming load: a bad deploy fails requests at any traffic level.
+    const injected = [
+      ...graph.nodes.filter((n) => !n.down && hasNodeFaults(n)).map((n) => `${n.label} (${shortFaults(n.faults).join(", ")})`),
+      ...graph.edges.filter((e) => hasEdgeFaults(e)).map((e) => `${label(e.source)} → ${label(e.target)} (${shortFaults(e.faults).join(", ")})`),
+    ];
     const why = down.length
       ? `${down.map((n) => n.label).join(", ")} ${down.length > 1 ? "are" : "is"} offline`
-      : bn
+      : bn && bn.demand >= 1
         ? `${label(s.bottleneckId)} is overloaded at ${pct(bn.demand)} of its capacity`
-        : "requests are being dropped";
+        : injected.length
+          ? `injected fault${injected.length > 1 ? "s" : ""} on ${injected.slice(0, 2).join(" and ")}${injected.length > 2 ? ` and ${injected.length - 2} more` : ""}`
+          : bn
+            ? `${label(s.bottleneckId)} is the weakest link at ${pct(bn.demand)} of its capacity`
+            : "requests are being dropped";
     return { tone: "bad", headline: `${pct(failing, failing < 0.1 ? 1 : 0)} of requests fail: ${why}.`, next };
   }
   const growing = Object.values(result.nodes).find(

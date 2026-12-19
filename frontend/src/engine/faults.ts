@@ -393,3 +393,28 @@ export function fmtFault(def: FaultDef, v: number): string {
 /** Which kinds can be partially faulted at all (for hiding empty menus). */
 export const FAULTABLE_KINDS = new Set(NODE_FAULTS.flatMap((f) => f.kinds));
 export const kindTitle = (k: NodeKind) => SPECS[k].title;
+
+const SHORT: Record<string, (v: number) => string> = {
+  capacityLoss: (v) => `−${Math.round(v * 100)}% instances`,
+  slowdown: (v) => `${+v.toFixed(1)}× slower`,
+  errorRate: (v) => `${Math.round(v * 100)}% errors`,
+  pauseMs: (v) => `+${Math.round(v)} ms pauses`,
+  hitRateLoss: (v) => (v >= 0.999 ? "cache cold" : `−${Math.round(v * 100)}% hit rate`),
+  replicaLag: () => "lagging",
+  readOnly: () => "read-only",
+  hotKey: (v) => `hot key ${Math.round(v * 100)}%`,
+  poisonRate: (v) => `${Math.round(v * 100)}% poison`,
+  quotaCut: (v) => `quota −${Math.round(v * 100)}%`,
+  retryStorm: (v) => `retries ×${Math.round(v)}`,
+  cut: () => "cut",
+  latencyMs: (v) => `+${Math.round(v)} ms`,
+  lossRate: (v) => `${Math.round(v * 100)}% loss`,
+};
+
+/** Tight labels for node plates and connection labels, e.g. "20% errors · +400 ms pauses". */
+export function shortFaults(faults: NodeFaults | EdgeFaults | undefined): string[] {
+  if (!faults) return [];
+  return Object.entries(faults)
+    .filter(([, v]) => v !== undefined && v !== false)
+    .map(([k, v]) => SHORT[k]?.(typeof v === "number" ? v : 1) ?? k);
+}
