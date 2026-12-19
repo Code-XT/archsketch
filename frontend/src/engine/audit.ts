@@ -431,7 +431,7 @@ export function auditGraph(graph: SimGraph, result: SimResult = simulate(graph))
       rule: "missing-rate-limit",
       severity: "warning",
       title: `No rate limiter protects the backend from ${c.label}`,
-      detail: `A retry storm, abusive client or flash sale (try the 5× spike) goes straight to the services. A limit of ~${rps(limit)} rps sheds the excess with cheap 429s instead of letting it melt the database.`,
+      detail: `A retry storm, abusive client or flash sale (try one from Chaos) goes straight to the services. A limit of ~${rps(limit)} rps sheds the excess with cheap 429s instead of letting it melt the database.`,
       nodeIds: [c.id],
       fix,
     });

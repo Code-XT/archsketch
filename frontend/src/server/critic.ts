@@ -146,7 +146,7 @@ export function offlineCritique(audit: AuditReport, notice?: string): CritiqueRe
   const warn = audit.findings.filter((f) => f.severity === "warning").length;
   const summary =
     audit.findings.length === 0
-      ? "No structural or capacity problems found under the current load. Try the 5× spike or kill a component to stress it."
+      ? "No structural or capacity problems found under the current load. Open Chaos to spike traffic, break components or run a game day."
       : `Offline audit scored this design ${audit.score}/100 (grade ${audit.grade}) with ${crit} critical and ${warn} warning finding${
           warn === 1 ? "" : "s"
         }. Fix the critical ones first; each has a one-click auto-fix where a safe change exists.`;
