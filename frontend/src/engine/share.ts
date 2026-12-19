@@ -10,11 +10,17 @@ export const SHARE_VERSION = 1;
 const MAX_DECODED_BYTES = 512 * 1024;
 const MAX_ENCODED_CHARS = 64 * 1024;
 
-type CompactNode = [id: string, kind: string, label: string, config: unknown, flags: number, x: number, y: number];
+// Faults ride along as an optional last element, so links made before chaos testing still decode.
+type CompactNode = [id: string, kind: string, label: string, config: unknown, flags: number, x: number, y: number, faults?: unknown];
+type CompactEdge = [source: string, target: string] | [source: string, target: string, faults: unknown];
 interface CompactDoc {
   v: number;
   n: CompactNode[];
-  e: [string, string][];
+  e: CompactEdge[];
+  /** Global chaos. */
+  c?: unknown;
+  /** SLO. */
+  s?: unknown;
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -65,8 +71,11 @@ export async function encodeGraph(g: SimGraph): Promise<string> {
       (n.down ? 1 : 0) | (n.spike ? 2 : 0),
       Math.round(n.position?.x ?? 0),
       Math.round(n.position?.y ?? 0),
-    ]),
-    e: g.edges.map((e) => [e.source, e.target]),
+      ...(n.faults ? [n.faults] : []),
+    ] as CompactNode),
+    e: g.edges.map((e) => (e.faults ? [e.source, e.target, e.faults] : [e.source, e.target])),
+    ...(g.chaos ? { c: g.chaos } : {}),
+    ...(g.slo ? { s: g.slo } : {}),
   };
   const json = new TextEncoder().encode(JSON.stringify(doc));
   return toBase64Url(await pipe(json, new CompressionStream("deflate-raw"), Infinity));
@@ -82,10 +91,21 @@ export async function decodeGraph(encoded: string): Promise<SimGraph | null> {
     return sanitizeGraph({
       nodes: doc.n.map((t) =>
         Array.isArray(t)
-          ? { id: t[0], kind: t[1], label: t[2], config: t[3], down: Boolean(+t[4] & 1), spike: Boolean(+t[4] & 2), position: { x: t[5], y: t[6] } }
+          ? {
+              id: t[0],
+              kind: t[1],
+              label: t[2],
+              config: t[3],
+              down: Boolean(+t[4] & 1),
+              spike: Boolean(+t[4] & 2),
+              position: { x: t[5], y: t[6] },
+              faults: t[7],
+            }
           : null,
       ),
-      edges: doc.e.map((t) => (Array.isArray(t) ? { source: t[0], target: t[1] } : null)),
+      edges: doc.e.map((t) => (Array.isArray(t) ? { source: t[0], target: t[1], faults: t[2] } : null)),
+      chaos: doc.c,
+      slo: doc.s,
     });
   } catch {
     return null;

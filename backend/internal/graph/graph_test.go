@@ -137,3 +137,30 @@ func TestRegionsRealtimeAndSearch(t *testing.T) {
 		t.Fatalf("known keys dropped: %+v", n.Nodes)
 	}
 }
+
+func TestChaosSettingsSurviveNormalize(t *testing.T) {
+	g := parse(t, `{"nodes":[
+	 {"id":"c","kind":"client","config":{"rps":1000},"faults":{"retryStorm":3}},
+	 {"id":"a","kind":"app","faults":{"errorRate":0.2,"readOnly":true,"evil":"x","pauseMs":"slow"}}],
+	 "edges":[{"source":"c","target":"a","faults":{"cut":true,"latencyMs":120,"bogus":1}}],
+	 "chaos":{"trafficMultiplier":2,"scalingFrozen":true,"other":1},
+	 "slo":{"availability":0.999,"p99Ms":300}}`)
+	r := Validate(g)
+	if !r.Valid || codes(r)["unknown_fault"] != 1 {
+		t.Fatalf("expected one unknown_fault warning, got %+v", r.Issues)
+	}
+	n := Normalize(g)
+	f := n.Nodes[1].Faults
+	if string(f["errorRate"]) != "0.2" || string(f["readOnly"]) != "true" || f["evil"] != nil || f["pauseMs"] != nil {
+		t.Fatalf("node faults: %v", f)
+	}
+	if e := n.Edges[0].Faults; string(e["cut"]) != "true" || string(e["latencyMs"]) != "120" || e["bogus"] != nil {
+		t.Fatalf("edge faults: %v", e)
+	}
+	if string(n.Chaos["trafficMultiplier"]) != "2" || n.Chaos["other"] != nil || string(n.SLO["p99Ms"]) != "300" {
+		t.Fatalf("chaos %v slo %v", n.Chaos, n.SLO)
+	}
+	if n.Nodes[0].Faults == nil || string(n.Nodes[0].Faults["retryStorm"]) != "3" {
+		t.Fatalf("client faults dropped: %v", n.Nodes[0].Faults)
+	}
+}

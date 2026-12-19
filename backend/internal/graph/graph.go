@@ -58,6 +58,7 @@ type Node struct {
 	Config   map[string]json.RawMessage `json:"config,omitempty"`
 	Down     bool                       `json:"down,omitempty"`
 	Spike    bool                       `json:"spike,omitempty"`
+	Faults   map[string]json.RawMessage `json:"faults,omitempty"`
 	Position *struct {
 		X float64 `json:"x"`
 		Y float64 `json:"y"`
@@ -66,15 +67,60 @@ type Node struct {
 
 // Edge is a directed traffic connection.
 type Edge struct {
-	ID     string `json:"id,omitempty"`
-	Source string `json:"source"`
-	Target string `json:"target"`
+	ID     string                     `json:"id,omitempty"`
+	Source string                     `json:"source"`
+	Target string                     `json:"target"`
+	Faults map[string]json.RawMessage `json:"faults,omitempty"`
 }
 
 // Graph is a full architecture document.
 type Graph struct {
-	Nodes []Node `json:"nodes"`
-	Edges []Edge `json:"edges"`
+	Nodes []Node                     `json:"nodes"`
+	Edges []Edge                     `json:"edges"`
+	Chaos map[string]json.RawMessage `json:"chaos,omitempty"`
+	SLO   map[string]json.RawMessage `json:"slo,omitempty"`
+}
+
+// Chaos settings the simulator understands, by where they live. The frontend
+// clamps ranges and decides which faults apply to which kind when it loads a
+// document; the server only keeps known keys holding a number or true.
+var (
+	nodeFaultKeys = map[string]bool{
+		"capacityLoss": true, "slowdown": true, "errorRate": true, "pauseMs": true, "hitRateLoss": true,
+		"replicaLag": true, "readOnly": true, "hotKey": true, "poisonRate": true, "quotaCut": true, "retryStorm": true,
+	}
+	edgeFaultKeys = map[string]bool{"cut": true, "latencyMs": true, "lossRate": true}
+	chaosKeys     = map[string]bool{"trafficMultiplier": true, "scalingFrozen": true}
+	sloKeys       = map[string]bool{"availability": true, "p99Ms": true}
+)
+
+// keepSettings returns the known keys whose values are a finite number or true.
+func keepSettings(in map[string]json.RawMessage, known map[string]bool) (map[string]json.RawMessage, []string) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := map[string]json.RawMessage{}
+	var dropped []string
+	for k, raw := range in {
+		if !known[k] || len(raw) > 32 {
+			dropped = append(dropped, k)
+			continue
+		}
+		var b bool
+		var f float64
+		if json.Unmarshal(raw, &b) == nil && b {
+			out[k] = json.RawMessage("true")
+		} else if json.Unmarshal(raw, &f) == nil {
+			out[k] = raw
+		} else {
+			dropped = append(dropped, k)
+		}
+	}
+	sort.Strings(dropped)
+	if len(out) == 0 {
+		return nil, dropped
+	}
+	return out, dropped
 }
 
 // Severity of a validation issue. Errors make a document unacceptable for storage.
@@ -141,6 +187,9 @@ func Validate(g Graph) Report {
 		}
 		if len([]rune(n.Label)) > MaxLabelLen {
 			add(Warning, "long_label", fmt.Sprintf("label of %q is longer than %d characters and will be truncated", n.ID, MaxLabelLen), n.ID)
+		}
+		if _, dropped := keepSettings(n.Faults, nodeFaultKeys); len(dropped) > 0 {
+			add(Warning, "unknown_fault", fmt.Sprintf("%s: unknown or invalid faults %v will be dropped", n.ID, dropped), n.ID)
 		}
 		for key, raw := range n.Config {
 			rule, ok := numericRules[n.Kind][key]
@@ -284,6 +333,8 @@ var configKeys = map[string][]string{
 // removed. Call it only on documents that passed Validate.
 func Normalize(g Graph) Graph {
 	out := Graph{Nodes: make([]Node, 0, len(g.Nodes)), Edges: make([]Edge, 0, len(g.Edges))}
+	out.Chaos, _ = keepSettings(g.Chaos, chaosKeys)
+	out.SLO, _ = keepSettings(g.SLO, sloKeys)
 	known := map[string]bool{}
 	for _, n := range g.Nodes {
 		cfg := map[string]json.RawMessage{}
@@ -293,6 +344,7 @@ func Normalize(g Graph) Graph {
 			}
 		}
 		n.Config = cfg
+		n.Faults, _ = keepSettings(n.Faults, nodeFaultKeys)
 		n.Label = truncateRunes(n.Label, MaxLabelLen)
 		known[n.ID] = true
 		out.Nodes = append(out.Nodes, n)
@@ -306,6 +358,7 @@ func Normalize(g Graph) Graph {
 		if !idRE.MatchString(e.ID) && len(e.ID) > 0 {
 			e.ID = ""
 		}
+		e.Faults, _ = keepSettings(e.Faults, edgeFaultKeys)
 		seen[key] = true
 		out.Edges = append(out.Edges, e)
 	}

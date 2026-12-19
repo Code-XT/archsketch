@@ -3,6 +3,7 @@
  * Unknown kinds/keys are dropped, configs clamped, sizes bounded.
  */
 import { isNodeKind, sanitizeConfig } from "./catalog";
+import { sanitizeChaos, sanitizeEdgeFaults, sanitizeNodeFaults, sanitizeSlo } from "./faults";
 import type { SimEdge, SimGraph, SimNode } from "./types";
 
 export const LIMITS = { nodes: 120, edges: 400, label: 40 } as const;
@@ -13,7 +14,7 @@ const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? Math.
 
 export function sanitizeGraph(raw: unknown): SimGraph | null {
   if (!raw || typeof raw !== "object") return null;
-  const r = raw as { nodes?: unknown; edges?: unknown };
+  const r = raw as { nodes?: unknown; edges?: unknown; chaos?: unknown; slo?: unknown };
   if (!Array.isArray(r.nodes) || !Array.isArray(r.edges)) return null;
   if (r.nodes.length > LIMITS.nodes || r.edges.length > LIMITS.edges) return null;
 
@@ -38,6 +39,7 @@ export function sanitizeGraph(raw: unknown): SimGraph | null {
       config: sanitizeConfig(n.kind, n.config),
       down: n.down === true || undefined,
       spike: (n.kind === "client" && n.spike === true) || undefined,
+      faults: sanitizeNodeFaults(n.kind, n.faults),
       position: x !== undefined && y !== undefined ? { x, y } : undefined,
     } as SimNode);
   }
@@ -52,7 +54,15 @@ export function sanitizeGraph(raw: unknown): SimGraph | null {
     const key = `${e.source}->${e.target}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    edges.push({ id: typeof e.id === "string" && EDGE_ID_RE.test(e.id) ? e.id : `e-${e.source}-${e.target}`, source: e.source, target: e.target });
+    const faults = sanitizeEdgeFaults(e.faults);
+    edges.push({
+      id: typeof e.id === "string" && EDGE_ID_RE.test(e.id) ? e.id : `e-${e.source}-${e.target}`,
+      source: e.source,
+      target: e.target,
+      ...(faults ? { faults } : {}),
+    });
   }
-  return { nodes, edges };
+  const chaos = sanitizeChaos(r.chaos);
+  const slo = sanitizeSlo(r.slo);
+  return { nodes, edges, ...(chaos ? { chaos } : {}), ...(slo ? { slo } : {}) };
 }
