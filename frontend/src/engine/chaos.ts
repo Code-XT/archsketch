@@ -91,7 +91,7 @@ const scaleFaults = (f: NodeFaults, k: number): NodeFaults => {
   return out;
 };
 
-function mergeNodeFaults(a: NodeFaults | undefined, b: NodeFaults): NodeFaults {
+export function mergeNodeFaults(a: NodeFaults | undefined, b: NodeFaults): NodeFaults {
   const out: NodeFaults = { ...a };
   for (const [key, v] of Object.entries(b) as [keyof NodeFaults, number | boolean][]) {
     const cur = out[key];

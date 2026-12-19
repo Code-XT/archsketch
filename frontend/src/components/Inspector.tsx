@@ -277,8 +277,6 @@ export function Inspector({ node, metrics, onChange, onDelete, children }: Inspe
       </header>
       <p className="inspector__desc">{spec.description}</p>
 
-      {children}
-
       <section className="inspector__section" aria-label="Configuration">
         <h3>Configuration</h3>
         {kind === "external" && (
@@ -307,6 +305,8 @@ export function Inspector({ node, metrics, onChange, onDelete, children }: Inspe
           <NodeStats m={metrics} kind={kind} />
         </section>
       )}
+
+      {children}
 
       <button type="button" className="btn btn--ghost btn--danger" onClick={() => onDelete(node.id)}>
         Remove component

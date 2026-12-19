@@ -12,6 +12,8 @@ import {
   useEdgesState,
   useNodesState,
   useReactFlow,
+  getNodesBounds,
+  getViewportForBounds,
   type Connection,
   type IsValidConnection,
   type OnConnectEnd,
@@ -39,11 +41,28 @@ import {
 import { loadRoom, roomsEnabled } from "@/lib/rooms";
 import { autoConnection, connectionProblem } from "@/lib/connect";
 import { COL_GAP, ROW_GAP, tidyLayout } from "@/lib/layout";
-import { fromSimGraph, newId, structuralKey, toSimGraph, type ArchData, type ArchNode, type FlowEdge } from "@/lib/graph";
+import {
+  fromSimGraph,
+  newId,
+  structuralKey,
+  toSimGraph,
+  type ArchData,
+  type ArchNode,
+  type FlowEdge,
+  type GraphExtras,
+} from "@/lib/graph";
 import { AnalyzeDrawer } from "./AnalyzeDrawer";
 import { ArchNodeView, STATUS_COLOR } from "./ArchNodeView";
 import { FlowEdgeView, PARTICLE_BUDGET, particleCount } from "./FlowEdgeView";
-import { ChaosControls } from "./ChaosControls";
+import { NodeFaultControls } from "./FaultControls";
+import { EdgeInspector } from "./EdgeInspector";
+import { ChaosPanel, activeFaults, type ActiveFault } from "./ChaosPanel";
+import { GameDayDock } from "./GameDayDock";
+import { mergeNodeFaults, zoneImpact, type Scenario } from "@/engine/chaos";
+import { faultsFor } from "@/engine/faults";
+import { scenariosFor } from "@/engine/scenarios";
+import { useChaosRunner } from "@/lib/useChaosRunner";
+import type { EdgeFaults, GlobalChaos, Slo } from "@/engine/types";
 import { CostBreakdown } from "./CostBreakdown";
 import { DesignsPanel, type CurrentDesign } from "./DesignsPanel";
 import { EndpointTable } from "./EndpointTable";
@@ -78,6 +97,7 @@ function editKey(g: SimGraph): string {
   return JSON.stringify([
     g.nodes.map((n) => [n.id, n.kind, n.label, n.config, n.position?.x, n.position?.y]),
     g.edges.map((e) => [e.source, e.target]),
+    g.slo ?? null,
   ]);
 }
 
@@ -111,6 +131,10 @@ function Workbench() {
   const [current, setCurrent] = useState<CurrentDesign>({ kind: "preset", presetId: DEFAULT_PRESET });
   const [designs, setDesigns] = useState<SavedDesign[]>([]);
   const [hydrated, setHydrated] = useState(false);
+  /** Global chaos and the SLO: graph-wide, kept beside React Flow's nodes and edges. */
+  const [extras, setExtras] = useState<GraphExtras>({});
+  const extrasRef = useRef(extras);
+  extrasRef.current = extras;
   const [baseline, setBaseline] = useState(() => editKey(toSimGraph(initial.nodes, initial.edges)));
   const [storageError, setStorageError] = useState(false);
   const titleRef = useRef<HTMLInputElement>(null);
@@ -142,7 +166,7 @@ function Workbench() {
   const wrapper = useRef<HTMLDivElement>(null);
 
   // ---- Simulation ----------------------------------------------------------------
-  const rawGraph = toSimGraph(nodes, edges);
+  const rawGraph = toSimGraph(nodes, edges, extras);
   const key = structuralKey(rawGraph);
   // eslint-disable-next-line react-hooks/exhaustive-deps -- re-derive only when structure changes, not on drag
   const graph: SimGraph = useMemo(() => rawGraph, [key]);
@@ -191,6 +215,7 @@ function Workbench() {
       const rf = fromSimGraph(g);
       setNodes(rf.nodes);
       setEdges(rf.edges);
+      setExtras({ chaos: g.chaos, slo: g.slo });
       setSimState(emptyState());
       setSimSeconds(0);
       fitSoon(300);
@@ -213,7 +238,7 @@ function Workbench() {
     if (cur.kind !== "saved") return list;
     const d = list.find((x) => x.id === cur.id);
     if (!d) return list;
-    const g = plain(toSimGraph(ns, es));
+    const g = plain(toSimGraph(ns, es, extrasRef.current));
     if (JSON.stringify(g) === JSON.stringify(d.graph)) return list;
     const next = upsertDesign(list, { ...d, graph: g, updatedAt: Date.now() });
     persist(next);
@@ -268,14 +293,14 @@ function Workbench() {
   }, [openDesign]);
 
   // Autosave the open saved design shortly after each edit (including layout moves).
-  const liveSig = JSON.stringify(toSimGraph(nodes, edges));
+  const liveSig = JSON.stringify(toSimGraph(nodes, edges, extras));
   useEffect(() => {
     if (!hydrated || current.kind !== "saved") return;
     const t = window.setTimeout(flushCurrent, 400);
     return () => window.clearTimeout(t);
   }, [liveSig, current, hydrated, flushCurrent]);
 
-  const dirty = current.kind !== "saved" && editKey(toSimGraph(nodes, edges)) !== baseline;
+  const dirty = current.kind !== "saved" && editKey(toSimGraph(nodes, edges, extras)) !== baseline;
 
   /** Before leaving a preset or shared design with edits, make sure the user means to drop them. */
   const confirmLeave = useCallback(() => {
@@ -310,7 +335,7 @@ function Workbench() {
   const saveAsMine = () => {
     const list = liveRef.current.designs;
     const base = current.kind === "preset" ? `${presetById(current.presetId)!.name} (mine)` : "Shared design";
-    const d = createDesign(list, base, plain(toSimGraph(nodes, edges)));
+    const d = createDesign(list, base, plain(toSimGraph(nodes, edges, extras)));
     persist(upsertDesign(list, d));
     setCurrent({ kind: "saved", id: d.id });
     try {
@@ -347,7 +372,7 @@ function Workbench() {
 
   const live2 = useRef({ nodes, edges });
   live2.current = { nodes, edges };
-  const getGraph = useCallback(() => toSimGraph(live2.current.nodes, live2.current.edges), []);
+  const getGraph = useCallback(() => toSimGraph(live2.current.nodes, live2.current.edges, extrasRef.current), []);
 
   const updateNode = useCallback(
     (id: string, patch: Partial<ArchData>) =>
@@ -471,24 +496,138 @@ function Workbench() {
   );
   const labelOf = useCallback((id: string) => nodes.find((n) => n.id === id)?.data.label ?? id, [nodes]);
 
-  // Global chaos: flash sale on every client / bring everything back.
+  // ---- Chaos: live faults, game days, blast radius -------------------------------
   const clients = nodes.filter((n) => n.data.kind === "client");
   const flashSale = clients.length > 0 && clients.every((n) => n.data.spike);
-  const anyDown = nodes.some((n) => n.data.down);
-  const toggleFlashSale = () =>
-    setNodes((ns) => ns.map((n) => (n.data.kind === "client" ? { ...n, data: { ...n.data, spike: !flashSale } } : n)));
-  const restoreAll = () =>
-    setNodes((ns) => ns.map((n) => (n.data.down ? { ...n, data: { ...n.data, down: false } } : n)));
+  const retrying = clients.length > 0 && clients.every((n) => n.data.faults?.retryStorm);
+  const mapNodes = (pred: (n: ArchNode) => boolean, f: (d: ArchData) => Partial<ArchData>) =>
+    setNodes((ns) => ns.map((n) => (pred(n) ? { ...n, data: { ...n.data, ...f(n.data) } } : n)));
+  const toggleFlashSale = () => mapNodes((n) => n.data.kind === "client", () => ({ spike: !flashSale }));
+  const toggleRetries = (on: boolean) =>
+    mapNodes(
+      (n) => n.data.kind === "client",
+      (d) => {
+        const { retryStorm: _drop, ...rest } = d.faults ?? {};
+        void _drop;
+        const faults = on ? { ...rest, retryStorm: 3 } : rest;
+        return { faults: Object.keys(faults).length ? faults : undefined };
+      },
+    );
+  const setChaos = useCallback((c: GlobalChaos | undefined) => {
+    const clean = c && Object.fromEntries(Object.entries(c).filter(([, v]) => v !== undefined));
+    setExtras((x) => ({ ...x, chaos: clean && Object.keys(clean).length ? (clean as GlobalChaos) : undefined }));
+  }, []);
+  const setSlo = useCallback((slo: Slo) => setExtras((x) => ({ ...x, slo })), []);
+  const clearNodeChaos = useCallback(
+    (id: string) => setNodes((ns) => ns.map((n) => (n.id === id ? { ...n, data: { ...n.data, down: false, spike: false, faults: undefined } } : n))),
+    [setNodes],
+  );
+  const setEdgeFaults = useCallback(
+    (id: string, faults: EdgeFaults | undefined) => setEdges((es) => es.map((e) => (e.id === id ? { ...e, data: { ...e.data, faults } } : e))),
+    [setEdges],
+  );
+  const restoreAll = () => {
+    setNodes((ns) => ns.map((n) => (n.data.down || n.data.spike || n.data.faults ? { ...n, data: { ...n.data, down: false, spike: false, faults: undefined } } : n)));
+    setEdges((es) => es.map((e) => (e.data?.faults ? { ...e, data: { ...e.data, faults: undefined } } : e)));
+    setChaos(undefined);
+  };
+  const loseZone = () => {
+    setNodes((ns) =>
+      ns.map((n) => {
+        const hit = zoneImpact({ id: n.id, kind: n.data.kind, label: n.data.label, config: n.data.config } as never, 0);
+        if (hit.down) return { ...n, data: { ...n.data, down: true } };
+        if (hit.faults) return { ...n, data: { ...n.data, faults: mergeNodeFaults(n.data.faults, hit.faults) } };
+        return n;
+      }),
+    );
+    setToast({ text: "Zone lost: single-zone parts are offline, spread pools lost a third. Multi-AZ databases are failing over (about 60 s)." });
+  };
+  const flushCaches = () => {
+    const can = (n: ArchNode) => faultsFor(n.data.kind).some((f) => f.key === "hitRateLoss");
+    if (!nodes.some(can)) {
+      setToast({ text: "This design has no cache or CDN to flush.", tone: "error" });
+      return;
+    }
+    mapNodes(can, (d) => ({ faults: { ...d.faults, hitRateLoss: 1 } }));
+  };
+  const selectedEdge = edges.find((e) => e.selected) ?? null;
+  const active: ActiveFault[] = useMemo(
+    () => activeFaults(graph, labelOf, clearNodeChaos, (id) => setEdgeFaults(id, undefined), setChaos),
+    [graph, labelOf, clearNodeChaos, setEdgeFaults, setChaos],
+  );
+  const selectFault = (f: ActiveFault) => {
+    if (f.nodeId) focusNodes([f.nodeId]);
+    else if (f.edgeId) setEdges((es) => es.map((e) => ({ ...e, selected: e.id === f.edgeId })));
+    if (f.nodeId || f.edgeId) panels.setRight(true);
+  };
+
+  // Game days run on a clean copy of the design in a worker; the canvas replays the result.
+  const runner = useChaosRunner();
+  const scenarios = useMemo(() => scenariosFor(graph), [graph]);
+  const [lastScenario, setLastScenario] = useState<Scenario | null>(null);
+  const [replayIndex, setReplayIndex] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const runGameDay = (s: Scenario) => {
+    setLastScenario(s);
+    setPlaying(false);
+    runner.startScenario(graph, s);
+    if (panels.narrow) panels.setLeft(null); // the overlay would cover the replay
+  };
+  const run = runner.run;
+  useEffect(() => {
+    if (!run) return;
+    setReplayIndex(0);
+    setPlaying(!reducedMotion);
+    // Fit the design into the space above the dock so the replay is visible.
+    const t = window.setTimeout(() => {
+      const dock = document.querySelector(".dockwrap")?.getBoundingClientRect().height ?? 0;
+      const el = wrapper.current;
+      const ns = getNodes();
+      if (!el || ns.length === 0) return;
+      // Fit into the canvas area above the dock. (fitView is queued until the next node
+      // change in React Flow 13, so the viewport is computed and set directly.)
+      const vp = getViewportForBounds(getNodesBounds(ns), el.clientWidth, Math.max(140, el.clientHeight - dock - 24), 0.2, 1.1, "8%");
+      fittedRef.current = false;
+      setViewport(vp, { duration: 300 });
+    }, 60);
+    return () => window.clearTimeout(t);
+    // Only when a new run arrives: re-renders during the replay must not cancel the fit.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [run]);
+  useEffect(() => {
+    if (!playing || !run) return;
+    // A whole run replays in about twelve seconds.
+    const step = Math.max(40, 12000 / run.ticks.length);
+    const t = window.setInterval(
+      () =>
+        setReplayIndex((i) => {
+          if (i >= run.ticks.length - 1) {
+            setPlaying(false);
+            return i;
+          }
+          return i + 1;
+        }),
+      step,
+    );
+    return () => window.clearInterval(t);
+  }, [playing, run]);
+  const closeRun = () => {
+    setPlaying(false);
+    runner.setRun(null);
+    fitSoon(300);
+  };
+  const replayTick = run ? run.ticks[Math.min(replayIndex, run.ticks.length - 1)] : null;
+  const blastKey = useMemo(() => JSON.stringify([key, graph.slo ?? null]), [key, graph.slo]);
 
   const applyOps = useCallback(
     (ops: PatchOp[]) => {
-      const next = applyPatch(toSimGraph(nodes, edges), ops);
+      const next = applyPatch(toSimGraph(nodes, edges, extras), ops);
       const rf = fromSimGraph(next);
       const touched = new Set(ops.flatMap((o) => (o.op === "add" ? [o.node.id] : o.op === "update" ? [o.id] : [])));
       setNodes(rf.nodes.map((n) => ({ ...n, selected: false, className: touched.has(n.id) ? "just-fixed" : undefined })));
       setEdges(rf.edges);
     },
-    [nodes, edges, setNodes, setEdges],
+    [nodes, edges, extras, setNodes, setEdges],
   );
 
   const focusNodes = useCallback(
@@ -512,9 +651,22 @@ function Workbench() {
     const wanted = Object.values(result.edges).reduce((a, e) => a + particleCount(e.rps), 0);
     return wanted > PARTICLE_BUDGET ? PARTICLE_BUDGET / wanted : 1;
   }, [result]);
+  // While replaying, the components a fault is hitting at that moment are outlined.
+  const replayTargets = useMemo(() => {
+    if (!run || !replayTick) return null;
+    const ids = run.scenario.events
+      .filter((e) => replayTick.active.includes(e.id))
+      .flatMap((e) => ("nodeId" in e.action ? [e.action.nodeId] : []));
+    return new Set(ids);
+  }, [run, replayTick]);
   const ctx = useMemo(
-    () => ({ result, reducedMotion, particleScale, highlight }),
-    [result, reducedMotion, particleScale, highlight],
+    () => ({
+      result: replayTick?.result ?? result,
+      reducedMotion,
+      particleScale,
+      highlight: replayTargets && highlight.size === 0 ? replayTargets : highlight,
+    }),
+    [result, replayTick, replayTargets, reducedMotion, particleScale, highlight],
   );
 
   // Headroom, load curve, steady-state review and fix previews: computed in a worker.
@@ -634,8 +786,8 @@ function Workbench() {
                 <path d="M15 4v16" />
               </svg>
             </button>
-            {anyDown && (
-              <button type="button" className="btn btn--ghost" onClick={restoreAll}>
+            {active.length > 0 && (
+              <button type="button" className="btn btn--ghost" onClick={restoreAll} title="Undo every fault, spike and outage">
                 Restore all
               </button>
             )}
@@ -644,12 +796,13 @@ function Workbench() {
             </button>
             <button
               type="button"
-              className="btn btn--warn"
-              aria-pressed={flashSale}
-              disabled={clients.length === 0}
-              onClick={toggleFlashSale}
+              className={`btn btn--warn ${active.length ? "has-count" : ""}`}
+              aria-pressed={panels.left === "chaos"}
+              disabled={nodes.length === 0}
+              onClick={() => toggleLeft("chaos")}
             >
-              {flashSale ? "End flash sale" : "Flash sale 5×"}
+              Chaos
+              {active.length > 0 && <span className="btn__count" aria-label={`${active.length} active`}>{active.length}</span>}
             </button>
           </div>
         </header>
@@ -683,11 +836,53 @@ function Workbench() {
             </svg>
             <span>Add</span>
           </button>
+          <button
+            type="button"
+            className="rail__btn"
+            aria-pressed={panels.left === "chaos"}
+            title="Chaos lab ( [ )"
+            onClick={() => toggleLeft("chaos")}
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+              <path d="M13 2L5 13h6l-1 9 8-11h-6z" />
+            </svg>
+            <span>Chaos</span>
+            {active.length > 0 && <span className="rail__dot" aria-hidden="true" />}
+          </button>
         </nav>
 
         {panels.left && (
-          <aside className="panel leftpanel" aria-label={panels.left === "designs" ? "Designs" : "Components"}>
-            {panels.left === "designs" ? (
+          <aside className="panel leftpanel" aria-label={panels.left === "designs" ? "Designs" : panels.left === "chaos" ? "Chaos lab" : "Components"}>
+            {panels.left === "chaos" ? (
+              <ChaosPanel
+                graph={graph}
+                label={labelOf}
+                active={active}
+                flashSale={flashSale}
+                retrying={retrying}
+                hasClients={clients.length > 0}
+                onChaos={setChaos}
+                onFlashSale={toggleFlashSale}
+                onRetries={toggleRetries}
+                onZone={loseZone}
+                onFlushCaches={flushCaches}
+                onRestoreAll={restoreAll}
+                onSelect={selectFault}
+                onHighlight={highlightIds}
+                onSlo={setSlo}
+                scenarios={scenarios}
+                onRun={runGameDay}
+                runningScenario={runner.busy.scenario}
+                blast={runner.blast?.report ?? null}
+                blastStale={Boolean(runner.blast && runner.blast.forKey !== blastKey)}
+                blastBusy={runner.busy.blast}
+                onBlast={() => runner.startBlast(graph, blastKey)}
+                onSelectNode={(id) => {
+                  focusNodes([id]);
+                  panels.setRight(true);
+                }}
+              />
+            ) : panels.left === "designs" ? (
               <DesignsPanel
                 current={current}
                 designs={designs}
@@ -810,8 +1005,17 @@ function Workbench() {
         <aside className="panel sidepanel" aria-label="Details">
           {selected ? (
             <Inspector node={selected} metrics={result.nodes[selected.id]} onChange={updateNode} onDelete={deleteNode}>
-              <ChaosControls node={selected} onChange={updateNode} />
+              <NodeFaultControls node={selected} onChange={updateNode} />
             </Inspector>
+          ) : selectedEdge ? (
+            <EdgeInspector
+              from={labelOf(selectedEdge.source)}
+              to={labelOf(selectedEdge.target)}
+              metrics={result.edges[selectedEdge.id]}
+              faults={selectedEdge.data?.faults}
+              onFaults={(f) => setEdgeFaults(selectedEdge.id, f)}
+              onDelete={() => setEdges((es) => es.filter((e) => e.id !== selectedEdge.id))}
+            />
           ) : (
             <div className="overview">
               <h2>{preset ? preset.name : savedDesign ? savedDesign.name : "Shared design"}</h2>
@@ -848,6 +1052,34 @@ function Workbench() {
           onFocus={focusNodes}
           onHighlight={highlightIds}
         />
+
+        {(run || runner.busy.scenario) && (
+          <div className="dockwrap">
+            {run && !runner.busy.scenario ? (
+              <GameDayDock
+                run={run}
+                index={Math.min(replayIndex, run.ticks.length - 1)}
+                playing={playing}
+                onIndex={setReplayIndex}
+                onPlay={(on) => {
+                  if (on && replayIndex >= run.ticks.length - 1) setReplayIndex(0);
+                  setPlaying(on);
+                }}
+                onClose={closeRun}
+                onRerun={() => lastScenario && runGameDay(scenariosFor(graph).find((x) => x.template.id === lastScenario.id && !("unavailable" in x.built))?.built as Scenario ?? lastScenario)}
+              />
+            ) : (
+              <p className="dock dock--busy" role="status">
+                Running {lastScenario?.name ?? "the game day"}…
+              </p>
+            )}
+          </div>
+        )}
+        {runner.error && (
+          <p className="dock dock--busy" role="alert">
+            The run failed: {runner.error}
+          </p>
+        )}
 
         <InsightBar
           result={result}

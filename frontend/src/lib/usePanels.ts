@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
 
-export type LeftPanel = "designs" | "components" | null;
+export type LeftPanel = "designs" | "components" | "chaos" | null;
 const KEY = "archsketch.layout.v1";
 /** Below this width the side panels float over the canvas instead of squeezing it. */
 export const NARROW_QUERY = "(max-width: 1100px)";
@@ -27,7 +27,7 @@ export function usePanels() {
       try {
         const saved = JSON.parse(localStorage.getItem(KEY) ?? "null") as { left?: unknown; right?: unknown } | null;
         if (saved) {
-          setLeftState(saved.left === "designs" || saved.left === "components" ? saved.left : null);
+          setLeftState(saved.left === "designs" || saved.left === "components" || saved.left === "chaos" ? saved.left : null);
           setRightState(saved.right !== false);
         }
       } catch {

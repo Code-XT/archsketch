@@ -1,4 +1,5 @@
 "use client";
+import { shortFaults } from "@/engine/faults";
 import { memo } from "react";
 import { BaseEdge, getBezierPath, useViewportStore, type EdgeProps } from "@xyflow/react";
 import type { LatencyBand } from "@/engine/types";
@@ -32,7 +33,9 @@ export function particleCount(rps: number): number {
 }
 
 function FlowEdgeViewImpl(props: EdgeProps<FlowEdge>) {
-  const { id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, selected } = props;
+  const { id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, selected, data } = props;
+  const faults = shortFaults(data?.faults);
+  const cut = Boolean(data?.faults?.cut);
   const { result, reducedMotion, particleScale } = useSim();
   // Boolean selectors: edges re-render only when a zoom threshold is crossed, not on every pan.
   const showParticles = useViewportStore((s) => s.transform[2] >= MIN_PARTICLE_ZOOM);
@@ -55,9 +58,22 @@ function FlowEdgeViewImpl(props: EdgeProps<FlowEdge>) {
           stroke: color,
           strokeWidth: selected ? 2.6 : 1.6,
           strokeOpacity: band === "idle" ? 0.7 : 0.55,
-          strokeDasharray: m?.async || band === "idle" ? "5 5" : undefined,
+          strokeDasharray: cut ? "2 6" : m?.async || band === "idle" ? "5 5" : undefined,
         }}
       />
+      {faults.length > 0 && (
+        <g transform={`translate(${labelX}, ${labelY + 11})`} className="flow-fault">
+          <title>{`Injected: ${faults.join(", ")}`}</title>
+          {cut ? (
+            <g className="flow-fault__cut">
+              <circle r={8} />
+              <path d="M-3.5 -3.5L3.5 3.5M3.5 -3.5L-3.5 3.5" />
+            </g>
+          ) : (
+            <text textAnchor="middle">{faults.join(", ")}</text>
+          )}
+        </g>
+      )}
       {!reducedMotion &&
         Array.from({ length: count }, (_, i) => (
           <circle key={`${dur.toFixed(2)}-${count}-${i}`} r={band === "red" ? 3.2 : 2.6} fill={color} className="flow-particle">

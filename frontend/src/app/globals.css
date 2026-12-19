@@ -726,11 +726,11 @@ table,
   padding: 0.35rem 0.4rem;
   color: var(--color-chalk);
 }
-.field input[type="range"] {
+:is(.field, .fault) input[type="range"] {
   accent-color: var(--color-draft);
   width: 100%;
 }
-.field input[type="checkbox"] {
+:is(.field, .fault__switch) input[type="checkbox"] {
   appearance: none;
   width: 34px;
   height: 19px;
@@ -741,7 +741,7 @@ table,
   cursor: pointer;
   transition: background 150ms;
 }
-.field input[type="checkbox"]::after {
+:is(.field, .fault__switch) input[type="checkbox"]::after {
   content: "";
   position: absolute;
   top: 2px;
@@ -752,10 +752,10 @@ table,
   background: var(--color-chalk);
   transition: transform 150ms;
 }
-.field input[type="checkbox"]:checked {
+:is(.field, .fault__switch) input[type="checkbox"]:checked {
   background: var(--color-draft);
 }
-.field input[type="checkbox"]:checked::after {
+:is(.field, .fault__switch) input[type="checkbox"]:checked::after {
   transform: translateX(15px);
 }
 
@@ -1551,4 +1551,512 @@ table,
 .react-flow__node:focus-visible .arch-node {
   outline: 2px solid var(--color-draft);
   outline-offset: 3px;
+}
+
+/* ---------- Faults (inspector) ---------- */
+.fault-group + .fault-group {
+  margin-top: 0.35rem;
+}
+.fault-group__title {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: var(--color-dim);
+  margin: 0.2rem 0 0.3rem;
+}
+.faults {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+.fault {
+  border-radius: 5px;
+  padding: 0.3rem 0.4rem;
+  margin: 0 -0.4rem;
+}
+.fault.is-on {
+  background: color-mix(in srgb, var(--color-bad) 8%, transparent);
+}
+.fault__switch {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  cursor: pointer;
+  font-size: 0.8125rem;
+}
+.fault__label {
+  flex: 1;
+  min-width: 0;
+}
+.fault__value {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--color-chalk);
+  font-variant-numeric: tabular-nums;
+}
+.fault__switch input[type="checkbox"]:checked {
+  background: var(--color-bad);
+}
+.fault__slider {
+  display: block;
+  width: 100%;
+  margin-top: 0.35rem;
+  accent-color: var(--color-bad);
+}
+.fault__help {
+  font-size: 0.71875rem;
+  line-height: 1.45;
+  color: var(--color-dim);
+  margin-top: 0.25rem;
+}
+.inspector__edge-title {
+  font-size: 0.9375rem;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+/* Injected faults on the canvas: dashed red rule plus what was injected. */
+.arch-node.is-faulted {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--color-bad) 70%, transparent);
+}
+.arch-node__faults {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.3rem;
+  margin-top: 0.35rem;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--color-bad);
+}
+.arch-node__faults svg {
+  flex: none;
+  margin-top: 0.1rem;
+}
+.flow-fault text {
+  font-size: 10px;
+  font-weight: 600;
+  fill: var(--color-bad);
+  paint-order: stroke;
+  stroke: var(--color-ink);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+.flow-fault__cut circle {
+  fill: var(--color-ink-deep);
+  stroke: var(--color-bad);
+  stroke-width: 1.5;
+}
+.flow-fault__cut path {
+  stroke: var(--color-bad);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+
+/* Count of active faults on the Chaos button / rail. */
+.btn__count {
+  min-width: 1.15rem;
+  padding: 0 0.3rem;
+  border-radius: 999px;
+  background: var(--color-bad);
+  color: var(--color-ink-deep);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  line-height: 1.15rem;
+  text-align: center;
+}
+.rail__btn {
+  position: relative;
+}
+.rail__dot {
+  position: absolute;
+  top: 6px;
+  right: 9px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--color-bad);
+  box-shadow: 0 0 0 2px var(--color-ink-deep);
+}
+
+/* ---------- Chaos lab (left panel) ---------- */
+.lab__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.3rem;
+}
+.lab__section {
+  border-top: 1px solid var(--color-rule);
+  padding-top: 0.75rem;
+  margin-top: 0.75rem;
+}
+.lab__section > .palette__heading {
+  margin-bottom: 0.45rem;
+}
+.lab__section .palette__hint {
+  margin-bottom: 0.55rem;
+}
+.lab-row {
+  padding: 0.3rem 0;
+}
+.lab__traffic {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  font-size: 0.8125rem;
+}
+.lab__traffic + .fault__slider {
+  accent-color: var(--color-warn);
+}
+.lab__stops,
+.lab__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.45rem;
+}
+.lab__actions {
+  margin-top: 0.6rem;
+}
+.chip {
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--color-rule-strong);
+  background: transparent;
+  color: var(--color-dim);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.chip:hover:not(:disabled) {
+  color: var(--color-chalk);
+  border-color: var(--color-dim);
+}
+.chip[aria-pressed="true"] {
+  color: var(--color-ink-deep);
+  background: var(--color-warn);
+  border-color: var(--color-warn);
+}
+.chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.lab-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+.lab-item,
+.scenario {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  border-radius: 5px;
+}
+.lab-item:hover {
+  background: var(--color-plate-raised);
+}
+.lab-item__main {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  padding: 0.3rem 0.45rem;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 5px;
+}
+.lab-item__main:disabled {
+  cursor: default;
+}
+.lab-item__target {
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+.lab-item__what {
+  font-size: 0.71875rem;
+  line-height: 1.4;
+  color: var(--color-dim);
+}
+.lab-item .lab-item__what {
+  color: var(--color-bad);
+}
+.scenario {
+  padding: 0.35rem 0.1rem 0.35rem 0.45rem;
+  align-items: flex-start;
+}
+.scenario + .scenario {
+  border-top: 1px solid color-mix(in srgb, var(--color-rule) 60%, transparent);
+}
+.scenario__text {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+.scenario .btn {
+  margin-top: 0.1rem;
+}
+.scenario.is-unavailable .lab-item__target {
+  color: var(--color-dim);
+}
+.slo {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.5rem;
+  margin-bottom: 0.7rem;
+}
+.slo label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.6875rem;
+  color: var(--color-dim);
+}
+.slo select,
+.slo input {
+  width: 100%;
+  padding: 0.3rem 0.4rem;
+  border-radius: 5px;
+  border: 1px solid var(--color-rule-strong);
+  background: var(--color-ink-deep);
+  color: var(--color-chalk);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+.seg {
+  display: flex;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--color-rule);
+  background: var(--color-ink-deep);
+  margin-bottom: 0.4rem;
+}
+.seg button {
+  flex: 1;
+  padding: 0.25rem 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-dim);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.seg button[aria-selected="true"] {
+  background: var(--color-plate-raised);
+  color: var(--color-chalk);
+}
+.blast__summary {
+  font-size: 0.75rem;
+  line-height: 1.45;
+  margin: 0.6rem 0 0.4rem;
+}
+.blast {
+  display: flex;
+  flex-direction: column;
+}
+.blast__row .lab-item__main {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "name value"
+    "bar bar";
+  gap: 0.2rem 0.5rem;
+}
+.blast__row:hover {
+  background: var(--color-plate-raised);
+  border-radius: 5px;
+}
+.blast__name {
+  grid-area: name;
+  font-size: 0.75rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.blast__value {
+  grid-area: value;
+  font-size: 0.71875rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-dim);
+}
+.blast__row.is-bad .blast__value {
+  color: var(--color-bad);
+}
+.blast__bar {
+  grid-area: bar;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--color-rule);
+  overflow: hidden;
+}
+.blast__bar span {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--color-dim);
+}
+.blast__row.is-bad .blast__bar span {
+  background: var(--color-bad);
+}
+
+/* ---------- Game day dock (over the bottom of the canvas) ---------- */
+.dockwrap {
+  grid-area: canvas;
+  align-self: end;
+  z-index: 6;
+  margin: 0 0.75rem 0.75rem;
+  pointer-events: none;
+}
+.dock {
+  pointer-events: auto;
+  display: grid;
+  grid-template-columns: minmax(220px, 0.8fr) minmax(0, 2fr);
+  background: color-mix(in srgb, var(--color-ink-deep) 96%, transparent);
+  border: 1px solid var(--color-rule-strong);
+  border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(3, 10, 24, 0.55);
+  overflow: hidden;
+}
+.dock--busy {
+  display: block;
+  padding: 0.8rem 1rem;
+  font-size: 0.8125rem;
+  color: var(--color-dim);
+  grid-area: canvas;
+  align-self: end;
+  margin: 0 0.75rem 0.75rem;
+  z-index: 6;
+}
+.dockwrap .dock--busy {
+  margin: 0;
+}
+.dock__verdict {
+  padding: 0.8rem 0.95rem;
+  border-right: 1px solid var(--color-rule);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  min-width: 0;
+}
+.dock__title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.dock__title-row h2 {
+  font-size: 0.9375rem;
+  font-weight: 650;
+}
+.verdict {
+  padding: 0.1rem 0.45rem;
+  border-radius: 4px;
+  font-size: 0.71875rem;
+  font-weight: 700;
+  color: var(--color-ink-deep);
+}
+.verdict--pass {
+  background: var(--color-ok);
+}
+.verdict--fail {
+  background: var(--color-bad);
+}
+.dock__summary {
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--color-dim);
+}
+.dock__lines {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  list-style: disc;
+  padding-left: 1rem;
+}
+.dock__actions {
+  display: flex;
+  gap: 0.4rem;
+  margin-top: auto;
+  padding-top: 0.2rem;
+}
+.dock__timeline {
+  padding: 0.6rem 0.8rem 0.5rem;
+  min-width: 0;
+}
+.dock__controls {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.75rem;
+  margin-bottom: 0.25rem;
+}
+.dock__clock {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.dock__now {
+  color: var(--color-dim);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dock__breach {
+  color: var(--color-bad);
+  font-weight: 600;
+}
+.dock__chart {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 34vh;
+  cursor: ew-resize;
+  touch-action: none;
+}
+.dock__event {
+  fill: color-mix(in srgb, var(--color-bad) 12%, transparent);
+}
+.dock__event-label {
+  font-size: 10px;
+  font-weight: 600;
+  fill: var(--color-bad);
+}
+.dock__breach-mark {
+  fill: var(--color-bad);
+}
+.dock__strip-title {
+  font-size: 10px;
+  fill: var(--color-dim);
+}
+.dock__playhead {
+  stroke: var(--color-chalk);
+  stroke-width: 1;
+  opacity: 0.8;
+}
+@media (max-width: 900px) {
+  .dock {
+    grid-template-columns: 1fr;
+  }
+  .dock__verdict {
+    border-right: 0;
+    border-bottom: 1px solid var(--color-rule);
+  }
+  .dock__lines {
+    display: none;
+  }
+}
+.dock__chart:focus-visible {
+  outline-offset: 0;
+  border-radius: 4px;
 }

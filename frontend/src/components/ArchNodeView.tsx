@@ -1,4 +1,5 @@
 "use client";
+import { shortFaults } from "@/engine/faults";
 import { memo } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { SPECS } from "@/engine/catalog";
@@ -74,11 +75,12 @@ function ArchNodeViewImpl({ id, data, selected }: NodeProps<ArchNode>) {
   const spec = SPECS[data.kind];
   const status: NodeStatus = m?.status ?? "idle";
   const color = STATUS_COLOR[status];
+  const faults = data.down ? [] : shortFaults(data.faults);
   const isBottleneck = result.summary.bottleneckId === id && (status === "hot" || status === "overloaded");
 
   return (
     <div
-      className={`arch-node ${selected ? "is-selected" : ""} ${data.down ? "is-down" : ""} ${highlight.has(id) ? "is-highlighted" : ""}`}
+      className={`arch-node ${selected ? "is-selected" : ""} ${data.down ? "is-down" : ""} ${faults.length ? "is-faulted" : ""} ${highlight.has(id) ? "is-highlighted" : ""}`}
       style={{ ["--status" as string]: color }}
       aria-label={`${data.label}: ${STATUS_TEXT[status]}`}
     >
@@ -91,6 +93,14 @@ function ArchNodeViewImpl({ id, data, selected }: NodeProps<ArchNode>) {
         {data.spike && <span className="arch-node__badge">5×</span>}
       </div>
       <div className="arch-node__sub">{configSummary(data)}</div>
+      {faults.length > 0 && (
+        <div className="arch-node__faults" title={`Injected: ${faults.join(", ")}`}>
+          <svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor" aria-hidden="true">
+            <path d="M13 2L5 13h6l-1 9 8-11h-6z" />
+          </svg>
+          <span>{faults.join(", ")}</span>
+        </div>
+      )}
       {m && (
         <div className="arch-node__stats">
           {data.down ? (
