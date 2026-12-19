@@ -20,15 +20,24 @@ ArchSketch is a system design simulator, capacity planner and architecture criti
 - **Use real providers' limits.** A third-party API can be filled in from Stripe, Google Geocoding, SendGrid or Twilio SMS. Quotas and prices come from their public docs (checked December 2026, linked in the inspector); latency and error rates are typical estimates. Every value stays editable, because your account's limits may differ. Nothing calls the real APIs: the simulator runs thousands of virtual requests a second, which would hit real quotas, cost money and need your keys.
 - **Model several endpoints.** Each Client Traffic node is one traffic profile with its own rate, mix and payload; with more than one, the overview shows success and p99 for each.
 - **Watch traffic.** Particles flow along every connection. Green means under 50 ms downstream, amber 50–250 ms or a component near capacity, red over 250 ms or requests being dropped. Particle density follows RPS and speed follows latency.
-- **Break things.** Select a component and choose *Simulate outage*, or spike any client 5× (*Flash sale 5×* spikes all of them). Load balancers route around dead backends. Reads fall back from replicas to the primary. A dead cache stampedes the database. A queue soaks up a spike while its backlog grows and then drains over simulated time.
+- **Break things on purpose.** *Chaos* opens the chaos lab:
+  - **Partial faults per component**, grouped by layer, each with a strength slider. Infrastructure: lose instances, starved CPU or slow disk. Application: bad deploy errors, GC pauses. Data: cache flush, replica lag, read-only database, hot key, poison messages. Dependencies: provider errors and quota cuts. Plus a full outage.
+  - **Network faults per connection** (select an edge): partition, added latency and packet loss.
+  - **Global events:** traffic from 0.1× to 10×, flash sale, clients retrying every failure three times, autoscaling unavailable, losing an availability zone, flushing every cache.
+
+  Faults apply live, are marked on the canvas, and are listed with a one-click restore. Load balancers route around dead backends, reads fall back from replicas to the primary, a dead cache stampedes the database, and a queue soaks up a spike and drains it later.
+- **Run game days and load tests.** Fourteen scenarios play faults and traffic over simulated time, built for the design in front of you: a zone or region outage, database failover, bad deploy and rollback, retry storm, dependency brownout, cache stampede, network partition, slow disk, a surge with autoscaling down, Black Friday, finding the breaking point, a soak test and a daily wave. Scenarios that don't apply say why (for example "Needs a Redis Cache or CDN"). Each run is graded against your SLO, by default 99.9% of requests succeeding and the slowest 1% under 500 ms. The verdict gives the error budget burned, the time out of SLO, the first breach and how long recovery took. The canvas then replays the run: play, scrub, or step with the arrow keys.
+- **Find the blast radius.** Each component is taken down in turn (plus a whole zone), ranked by the traffic its loss costs and checked against the SLO.
 - **Know where you stand.** The bar along the bottom says in one sentence what is happening ("Postgres is near its limit at 98%, so a small spike will push it over"), suggests the most useful next step with its predicted effect (Apply / Show), and shows the **headroom**: how many times today's traffic the design takes before success drops below 99% or p99 passes 1 s, and which component gives out. The overview charts success and p99 from 0.1× to 3× today's traffic, with the breaking point marked.
 - **See the bill.** A monthly cost estimate is split into compute, managed DB, cache, messaging, network and storage, with line items.
 - **Get a review.** *Review* grades the design with an offline audit. Each finding comes with a one-click **auto-fix** that mutates the graph, such as adding a cache, buffering writes through Kafka, enabling a standby or scaling a pool, and a **preview** of what it would change (success, p99, monthly cost). Hovering a finding lights up the components it touches. The AI review is optional. With a Groq or Gemini key configured, *Run AI review* sends the topology and its simulated metrics to their free tier for deeper advice. Without a key the button is not shown, and everything else, including the audit and its auto-fixes, works the same.
-- **Share.** *Copy full link* compresses the whole design (topology, configs, chaos state and layout) into the URL, so nothing is uploaded. With the Go API deployed, *Copy short link* saves a snapshot on the server and gives a short `?room=` URL instead. Later edits don't change a snapshot; sharing again makes a new link.
+- **Share.** *Copy full link* compresses the whole design (topology, configs, faults, SLO and layout) into the URL, so nothing is uploaded. With the Go API deployed, *Copy short link* saves a snapshot on the server and gives a short `?room=` URL instead. Later edits don't change a snapshot; sharing again makes a new link.
 
 - **Use the space.** The rail on the left opens *Designs* or *Components*; the details panel on the right collapses too (`[` and `]` toggle them). On narrow screens both float over the canvas. The view refits when panels open or close.
 
 ![A 5× flash sale on the payments pipeline: the API stays at 100% success while Kafka builds a backlog](docs/flash-sale.png)
+
+![A bad-deploy game day on the payments pipeline: the verdict card, the success and p99 timelines, and the canvas replaying the moment the API fails a quarter of requests](docs/game-day.png)
 
 ## How the simulator works
 
@@ -75,6 +84,18 @@ Costs are rounded on-demand list prices at 730 h/month. Request-priced items (ga
 
 This is a teaching model, not a benchmark. Its numbers are internally consistent order-of-magnitude figures, which is enough to show *why* a design breaks and what fixes it.
 
+### Chaos and game days
+
+Faults act inside the simulation rather than on its output, so their effects cascade the way real ones do:
+
+- **Capacity and speed.** Lost instances shrink the queueing model. Slowdowns stretch service time, so a starved component saturates sooner. GC pauses add to its tail latency.
+- **Failures.** Error faults fail requests after they used capacity. A read-only database rejects writes only. A cut connection makes callers wait out their timeout (3 s without one) and then fail.
+- **Network.** Packet loss adds a 200 ms retransmit to the share of calls that lose a packet, and fails the few that lose every try.
+- **Retries.** Client retries are solved as a feedback loop: failures add load, which adds failures. A user's request fails only if every attempt does.
+- **Zone loss.** Losing a zone takes down components that live in one zone and removes a third of the capacity of anything spread over three. Multi-AZ databases are unavailable for a 60 s failover.
+
+A game day is a list of timed events over a traffic shape (steady, ramp, climb or wave); events can fade back out to model a recovery. The design is simulated tick by tick (at most 240 ticks), so queues fill and drain and autoscalers boot instances as they would. Each tick counts as out of SLO when success or the p99 misses the target. Availability burn is the share of the error budget used; latency burn compares slow requests with the 1% the target allows. Runs and blast-radius sweeps happen in a Web Worker, on a copy of the design with its live faults removed.
+
 ### The offline audit
 
 `frontend/src/engine/audit.ts` runs these checks:
@@ -91,7 +112,7 @@ Fixes are declarative patch ops (`update` / `add` / `connect` / `disconnect`). T
 
 ## Performance
 
-One simulation pass takes 0.1–0.4 ms for the presets and about 5 ms for a 120-component design, so the canvas re-simulates on every edit and every 250 ms tick. The heavier work (headroom search, load curve, the review's chaos probes and fix previews: about a hundred simulations) runs in a Web Worker once edits pause. Particles have a global budget and disappear when zoomed far out, and large designs render only what is on screen. Measured in headless Chromium, the 120-component design holds 60 fps idle, under a flash sale, while dragging, and with the review open.
+One simulation pass takes 0.1–0.4 ms for the presets and about 5 ms for a 120-component design, so the canvas re-simulates on every edit and every 250 ms tick. The heavier work (headroom search, load curve, the review's chaos probes and fix previews: about a hundred simulations) runs in a Web Worker once edits pause. So do game days, which take 30–80 ms each for the presets, and blast-radius sweeps. Particles have a global budget and disappear when zoomed far out, and large designs render only what is on screen. Measured in headless Chromium, the 120-component design holds 60 fps idle, under a flash sale, while dragging, and with the review open.
 
 ## Repository layout
 
